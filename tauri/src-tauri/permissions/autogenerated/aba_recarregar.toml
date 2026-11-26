@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-aba-recarregar"
+description = "Enables the aba_recarregar command without any pre-configured scope."
+commands.allow = ["aba_recarregar"]
+
+[[permission]]
+identifier = "deny-aba-recarregar"
+description = "Denies the aba_recarregar command without any pre-configured scope."
+commands.deny = ["aba_recarregar"]

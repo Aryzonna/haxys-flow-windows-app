@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-manutencao-limpar-log"
+description = "Enables the app_manutencao_limpar_log command without any pre-configured scope."
+commands.allow = ["app_manutencao_limpar_log"]
+
+[[permission]]
+identifier = "deny-app-manutencao-limpar-log"
+description = "Denies the app_manutencao_limpar_log command without any pre-configured scope."
+commands.deny = ["app_manutencao_limpar_log"]

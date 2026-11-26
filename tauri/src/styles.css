@@ -1,0 +1,119 @@
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: #0a0a0a;
+  overflow: hidden;
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+.titlebar {
+  display: flex;
+  align-items: center;
+  height: 38px;
+  padding-left: 10px;
+  box-sizing: border-box;
+}
+
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.spacer {
+  flex: 1;
+  align-self: stretch;
+}
+
+.tab {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: rgba(232, 234, 237, 0.55);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 400;
+  padding: 5px 14px;
+  border-radius: 8px;
+  cursor: pointer;
+  height: 28px;
+  line-height: 18px;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.tab:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(232, 234, 237, 0.8);
+}
+
+.tab.active {
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(232, 234, 237, 1);
+  font-weight: 600;
+}
+
+/* Nasce escondido: o Rust o acende quando o download termina (__haxysAtualizacaoPronta). */
+.atualizar {
+  display: none;
+  align-items: center;
+  background: rgba(0, 188, 212, 0.05);
+  color: #00bcd4;
+  border: 1px solid rgba(0, 188, 212, 0.3);
+  padding: 5px 14px;
+  margin-right: 8px;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.atualizar:hover {
+  background: rgba(0, 188, 212, 0.15);
+}
+
+/* 46x38 é a medida dos botões de legenda do Windows 11 — desenhados por nós, já que o Tauri
+   não expõe os nativos no Windows (tauri#9458). */
+.controls {
+  display: flex;
+  align-self: stretch;
+}
+
+.ctl {
+  width: 46px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: rgba(232, 234, 237, 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease;
+  align-self: stretch;
+}
+
+.ctl.icone {
+  width: 30px;
+  height: 28px;
+  align-self: center;
+  border-radius: 6px;
+  margin-right: 6px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.ctl:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ctl.close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}

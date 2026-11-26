@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-estado-inicial"
+description = "Enables the app_estado_inicial command without any pre-configured scope."
+commands.allow = ["app_estado_inicial"]
+
+[[permission]]
+identifier = "deny-app-estado-inicial"
+description = "Denies the app_estado_inicial command without any pre-configured scope."
+commands.deny = ["app_estado_inicial"]

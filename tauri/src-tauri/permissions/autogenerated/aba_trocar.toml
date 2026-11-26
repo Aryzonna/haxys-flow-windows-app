@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-aba-trocar"
+description = "Enables the aba_trocar command without any pre-configured scope."
+commands.allow = ["aba_trocar"]
+
+[[permission]]
+identifier = "deny-aba-trocar"
+description = "Denies the aba_trocar command without any pre-configured scope."
+commands.deny = ["aba_trocar"]

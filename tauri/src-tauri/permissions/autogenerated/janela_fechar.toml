@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-janela-fechar"
+description = "Enables the janela_fechar command without any pre-configured scope."
+commands.allow = ["janela_fechar"]
+
+[[permission]]
+identifier = "deny-janela-fechar"
+description = "Denies the janela_fechar command without any pre-configured scope."
+commands.deny = ["janela_fechar"]

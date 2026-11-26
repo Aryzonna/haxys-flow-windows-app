@@ -1,0 +1,309 @@
+//! HAXYS FLOW — edição Tauri.
+//!
+//! Porte do app Electron que mora em `desktop-app/`. Os dois são para COEXISTIR enquanto a
+//! estabilidade deste é medida: identifier diferente (`com.haxys.tauri`), pasta de dados
+//! diferente, canal de atualização diferente. Instalar um não mexe no outro.
+//!
+//! A arquitetura é a mesma do lado Electron e pela mesma razão: a janela principal não tem
+//! conteúdo próprio, ela hospeda uma webview para a barra de título e uma por aba. Ver
+//! `abas.rs`.
+
+mod abas;
+mod atalhos;
+mod atualizador;
+mod bandeja;
+mod edicao;
+mod log;
+mod login;
+mod navegacao;
+mod ponte;
+mod settings;
+mod store;
+mod widget;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tauri::window::WindowBuilder;
+use tauri::{AppHandle, Manager, WindowEvent, Wry};
+
+use abas::Abas;
+
+/// Quem abriu o app: o Windows no login, ou uma pessoa clicando no ícone? A distinção decide o
+/// que fazer com `startMode` — "iniciar minimizado" é sobre o login automático; quem clica no
+/// ícone quer a janela na frente, sempre.
+static ARRANQUE_AUTOMATICO: AtomicBool = AtomicBool::new(false);
+static SAINDO: AtomicBool = AtomicBool::new(false);
+
+pub fn marcar_saindo(_app: &AppHandle<Wry>) {
+    SAINDO.store(true, Ordering::SeqCst);
+}
+
+pub fn esta_saindo(_app: &AppHandle<Wry>) -> bool {
+    SAINDO.load(Ordering::SeqCst)
+}
+
+pub fn abrir_no_sistema(app: &AppHandle<Wry>, url: &str) {
+    use tauri_plugin_opener::OpenerExt;
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let _ = app.opener().open_url(url, None::<&str>);
+    }
+}
+
+pub fn sincronizar_inicio_com_windows(app: &AppHandle<Wry>, ligado: bool) {
+    use tauri_plugin_autostart::ManagerExt;
+    let gerente = app.autolaunch();
+
+    // NÃO CHAMAR `disable()` NO QUE JÁ ESTÁ DESLIGADO. O plugin apaga a entrada do registro do
+    // Windows, e apagar o que não existe devolve "arquivo não encontrado" (os error 2) — que
+    // caía no log como se gravar o ajuste tivesse falhado, em TODO arranque de quem nunca
+    // ligou a opção. Um aviso que aparece sempre e não significa nada treina quem der suporte
+    // a ignorar o log inteiro.
+    let ja_esta = gerente.is_enabled().unwrap_or(false);
+    if ja_esta == ligado {
+        return;
+    }
+
+    let resultado = if ligado { gerente.enable() } else { gerente.disable() };
+    match resultado {
+        Ok(()) => log_info!("início com o Windows: {}", if ligado { "ligado" } else { "desligado" }),
+        Err(e) => log_warn!("não consegui gravar o início automático: {e}"),
+    }
+}
+
+/// O X da janela: bandeja ou sair de verdade, conforme o ajuste.
+///
+/// Até a 1.1.x do app Electron o X SEMPRE escondia, e só "Sair" no menu da bandeja encerrava —
+/// quem não conhecia a bandeja fechava o app e ele continuava rodando.
+pub fn fechar_janela_principal(app: &AppHandle<Wry>) {
+    if settings::ler_ajustes().close_action == "quit" {
+        marcar_saindo(app);
+        atalhos::desregistrar_tudo(app);
+        app.exit(0);
+        return;
+    }
+    if let Some(janela) = app.get_window("main") {
+        let _ = janela.hide();
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    ARRANQUE_AUTOMATICO.store(
+        std::env::args().any(|a| a.contains("--autostart") || a.contains("--hidden")),
+        Ordering::SeqCst,
+    );
+
+    // ACELERAÇÃO POR HARDWARE — precisa ser decidida ANTES de qualquer webview existir, e a
+    // única via no WebView2 é um argumento de linha de comando do navegador. Depois que o
+    // motor sobe não há como desligar, e é por isso que a tela avisa que só vale reiniciando.
+    //
+    // A leitura do disco aqui é direta (o `store` ainda não subiu, porque depende do diretório
+    // de dados que só o `setup` conhece) — é o mesmo ovo-e-galinha do `disableHardwareAcceleration`
+    // no lado Electron, resolvido do mesmo jeito: ler cru, uma vez, antes de tudo.
+    if aceleracao_desligada_no_disco() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-gpu --disable-gpu-compositing",
+        );
+    }
+
+    tauri::Builder::default()
+        // Precisa ser o PRIMEIRO plugin, por exigência do próprio: é ele que intercepta a
+        // segunda instância antes de ela montar janela nenhuma.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // Se a segunda instância também veio do arranque automático, não mostrar a janela:
+            // acontece quando há entradas duplicadas no registro do Windows.
+            let escondida = argv
+                .iter()
+                .any(|a| a.contains("--autostart") || a.contains("--hidden"));
+            if escondida {
+                return;
+            }
+            if let Some(janela) = app.get_window("main") {
+                let _ = janela.unminimize();
+                let _ = janela.show();
+                let _ = janela.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            // O argumento é o que faz o app saber, no arranque, que quem o abriu foi o Windows
+            // e não uma pessoa clicando no ícone.
+            Some(vec!["--autostart"]),
+        ))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        // O ENDEREÇO DO CANAL NÃO É ESCOLHIDO AQUI, e não por preguiça: o plugin do updater não
+        // aceita endpoint em tempo de execução (só `target`, `pubkey`, `headers`). Então o
+        // canal de cada edição vem do config — `tauri.conf.json` para a pública e
+        // `tauri.interna.conf.json` sobrepondo para a interna, que é o mesmo desenho do
+        // `--config.publish.channel=interna` no lado electron-builder.
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(Abas::default())
+        .invoke_handler(tauri::generate_handler![
+            ponte::janela_minimizar,
+            ponte::janela_fechar,
+            ponte::janela_alternar_maximizada,
+            ponte::aba_trocar,
+            ponte::aba_ativa,
+            ponte::zoom_ajustar,
+            ponte::aba_recarregar,
+            ponte::abrir_externo,
+            ponte::app_versao,
+            ponte::app_abas,
+            ponte::app_ajustes_ler,
+            ponte::app_ajustes_gravar,
+            ponte::app_atualizacao_procurar,
+            ponte::app_atualizacao_instalar,
+            ponte::app_manutencao_limpar_cache,
+            ponte::app_manutencao_sair_das_contas,
+            ponte::app_manutencao_abrir_pasta,
+            ponte::app_manutencao_abrir_log,
+            ponte::app_manutencao_limpar_log,
+            ponte::app_reiniciar,
+            ponte::widget_alternar,
+            ponte::app_estado_inicial,
+        ])
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir).ok();
+            store::iniciar(dir.clone());
+            log::iniciar(dir);
+            settings::migrar_abas_legadas();
+
+            let ajustes = settings::ler_ajustes();
+            log_info!(
+                "versão {} — edição {} — canal {} — WebView2 {} — abas: {}",
+                app.package_info().version,
+                edicao::edicao(),
+                atualizador::canal(),
+                navegacao::versao_do_chromium(),
+                settings::nomes_das_abas().join(", ")
+            );
+
+            let janela = montar_janela(app.handle())?;
+            abas::criar_chrome(&janela)?;
+            abas::montar(&janela, &app.state::<Abas>());
+
+            bandeja::criar(app.handle())?;
+            atalhos::registrar(app.handle());
+            atualizador::iniciar(app.handle());
+
+            // O interruptor da tela e o registro do Windows precisam concordar já no arranque:
+            // desinstalar/reinstalar o app apaga a entrada do registro e deixaria a tela
+            // afirmando "ligado" para algo que não acontece mais.
+            sincronizar_inicio_com_windows(app.handle(), ajustes.start_with_windows);
+
+            if store::last_widget_open() {
+                widget::mostrar(app.handle());
+            }
+
+            aplicar_modo_de_arranque(&janela, &ajustes.start_mode);
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+fn aceleracao_desligada_no_disco() -> bool {
+    let Some(base) = dirs_do_app() else { return false };
+    let arquivo = base.join("haxysflow-settings.json");
+    let Ok(texto) = std::fs::read_to_string(arquivo) else { return false };
+    serde_json::from_str::<serde_json::Value>(&texto)
+        .ok()
+        .and_then(|v| v.get("hardwareAcceleration").and_then(|x| x.as_bool()))
+        == Some(false)
+}
+
+/// O mesmo caminho que o Tauri usa para `app_data_dir`, calculado sem o AppHandle — que ainda
+/// não existe no momento em que a aceleração precisa ser decidida.
+fn dirs_do_app() -> Option<std::path::PathBuf> {
+    let base = std::env::var("APPDATA").ok()?;
+    Some(std::path::PathBuf::from(base).join("com.haxys.tauri"))
+}
+
+fn montar_janela(app: &AppHandle<Wry>) -> tauri::Result<tauri::Window<Wry>> {
+    let b = store::main_bounds();
+
+    let mut construtor = WindowBuilder::new(app, "main")
+        .title("Haxys Flow")
+        .inner_size(b.width, b.height)
+        .min_inner_size(900.0, 600.0)
+        .visible(false)
+        // O Tauri não tem equivalente ao `titleBarOverlay` do Electron no Windows
+        // (titleBarStyle é macOS-only; ver tauri#9458). Então a decoração inteira sai e os
+        // três botões são desenhados por nós, na barra. O custo é o Snap Layouts do Windows 11
+        // (tauri#4531): sem o botão de maximizar NATIVO, o menu de layouts não abre no hover.
+        .decorations(false)
+        .background_color(tauri::window::Color(10, 10, 10, 255));
+
+    if let (Some(x), Some(y)) = (b.x, b.y) {
+        construtor = construtor.position(x, y);
+    }
+
+    let janela = construtor.build()?;
+
+    let app_para_eventos = app.clone();
+    let janela_para_eventos = janela.clone();
+    janela.on_window_event(move |evento| match evento {
+        WindowEvent::Resized(_) => {
+            abas::reposicionar(&janela_para_eventos, &app_para_eventos.state::<Abas>());
+            gravar_bounds(&janela_para_eventos);
+        }
+        WindowEvent::Moved(_) => gravar_bounds(&janela_para_eventos),
+        WindowEvent::CloseRequested { api, .. } => {
+            if !esta_saindo(&app_para_eventos) {
+                api.prevent_close();
+                fechar_janela_principal(&app_para_eventos);
+            }
+        }
+        _ => {}
+    });
+
+    Ok(janela)
+}
+
+fn gravar_bounds(janela: &tauri::Window<Wry>) {
+    if janela.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let escala = janela.scale_factor().unwrap_or(1.0);
+    let Ok(tamanho) = janela.inner_size() else { return };
+    let posicao = janela.outer_position().ok();
+
+    store::set_main_bounds(store::Bounds {
+        width: tamanho.width as f64 / escala,
+        height: tamanho.height as f64 / escala,
+        x: posicao.map(|p| p.x as f64 / escala),
+        y: posicao.map(|p| p.y as f64 / escala),
+    });
+}
+
+/// "Maximizada" vale sempre; "minimizada" e "só na bandeja" valem quando foi o WINDOWS que
+/// abriu o app. Quem clica no ícone está pedindo a janela — abrir minimizado nesse caso parece
+/// que o clique não funcionou, e a pessoa clica de novo (e esbarra na instância única).
+fn aplicar_modo_de_arranque(janela: &tauri::Window<Wry>, modo: &str) {
+    let automatico = ARRANQUE_AUTOMATICO.load(Ordering::SeqCst);
+    let modo = if automatico {
+        modo
+    } else if modo == "maximized" {
+        "maximized"
+    } else {
+        "window"
+    };
+
+    match modo {
+        "tray" => {}
+        "maximized" => {
+            let _ = janela.maximize();
+            let _ = janela.show();
+        }
+        "minimized" => {
+            let _ = janela.show();
+            let _ = janela.minimize();
+        }
+        _ => {
+            let _ = janela.show();
+        }
+    }
+}

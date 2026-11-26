@@ -1,0 +1,34 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "A barra de título (webview local `chrome`): trocar de aba, controles de janela e widget.",
+
+  "//": [
+    "SÓ A WEBVIEW `chrome`. As cinco abas de conteúdo não entram aqui — duas delas são sites",
+    "de TERCEIRO (gemini.google.com, labs.google) rodando dentro da nossa janela, e nenhuma",
+    "delas tem motivo para fechar a janela ou trocar de aba sozinha.",
+    "",
+    "A doc da struct Capability recomenda exatamente este recorte: 'On multiwebview windows,",
+    "prefer specifying webviews and omitting windows for a fine grained access control'."
+  ],
+
+  "webviews": ["chrome"],
+  "permissions": [
+    "core:default",
+    "opener:default",
+
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+
+    "allow-janela-minimizar",
+    "allow-janela-fechar",
+    "allow-janela-alternar-maximizada",
+    "allow-aba-trocar",
+    "allow-aba-ativa",
+    "allow-widget-alternar",
+    "allow-app-estado-inicial",
+    "allow-app-atualizacao-instalar"
+  ]
+}

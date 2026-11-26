@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-manutencao-sair-das-contas"
+description = "Enables the app_manutencao_sair_das_contas command without any pre-configured scope."
+commands.allow = ["app_manutencao_sair_das_contas"]
+
+[[permission]]
+identifier = "deny-app-manutencao-sair-das-contas"
+description = "Denies the app_manutencao_sair_das_contas command without any pre-configured scope."
+commands.deny = ["app_manutencao_sair_das_contas"]

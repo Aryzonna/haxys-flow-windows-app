@@ -1,0 +1,33 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "abas-teclado",
+  "description": "Zoom e recarregar pela tecla, nas cinco abas — inclusive nas de terceiro.",
+
+  "//": [
+    "POR QUE ISTO É UMA CAPABILITY SEPARADA, E NÃO UMA LINHA NA `flow-ponte`.",
+    "",
+    "Ctrl+= e F5 precisam funcionar na aba do Gemini e na do Google Flow também — são sites de",
+    "TERCEIRO, e `flow-ponte` existe justamente para não alcançá-los. Juntar as duas coisas",
+    "entregaria 'apagar sessão' e 'trocar o atalho global' a um script que não é nosso.",
+    "",
+    "Estes dois comandos são de outra natureza: agem só na aba ATIVA e não leem nada. O pior",
+    "que um script hostil consegue é redimensionar ou recarregar a própria página em que já",
+    "está rodando — algo que ele faria com `location.reload()` de qualquer jeito.",
+    "",
+    "A separação é o ponto: a cerca de verdade continua sendo o recorte, e é o recorte que",
+    "torna seguro abrir estes dois para todo mundo."
+  ],
+
+  "local": false,
+  "remote": {
+    "urls": [
+      "https://flow2.haxys.com.br/*",
+      "https://hub.haxys.com.br/*",
+      "https://core.haxys.com.br/*",
+      "https://gemini.google.com/*",
+      "https://labs.google/*"
+    ]
+  },
+  "webviews": ["haxys", "haxyshub", "haxyscore", "gemini", "googleflow"],
+  "permissions": ["allow-zoom-ajustar", "allow-aba-recarregar"]
+}

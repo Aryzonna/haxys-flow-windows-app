@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "//": [
+    "A EDIÇÃO INTERNA — sobreposição sobre tauri.conf.json, aplicada com `tauri build --config`.",
+    "",
+    "Só o CANAL de atualização muda aqui. `identifier` e `productName` continuam iguais aos da",
+    "pública de propósito: é o mesmo aplicativo, e instalar uma por cima da outra tem que ser",
+    "uma atualização, não uma segunda instalação. O mesmo desenho do lado Electron.",
+    "",
+    "As abas a mais (Hub e Core) NÃO vêm daqui — vêm de `HAXYS_EDICAO=interna` na compilação,",
+    "que o Rust lê com `option_env!` (ver edicao.rs). Config não alcança isso porque o catálogo",
+    "precisa estar decidido antes de a primeira janela existir.",
+    "",
+    "NUNCA publicar só uma edição: a outra fica sem arquivo no canal dela e PARA DE ATUALIZAR",
+    "EM SILÊNCIO. É por isso que `npm run dist` constrói o par."
+  ],
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/Aryzonna/haxys-flow-windows-app/releases/latest/download/interna-tauri.json"
+      ]
+    }
+  }
+}

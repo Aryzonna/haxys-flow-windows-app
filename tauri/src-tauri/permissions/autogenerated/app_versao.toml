@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-versao"
+description = "Enables the app_versao command without any pre-configured scope."
+commands.allow = ["app_versao"]
+
+[[permission]]
+identifier = "deny-app-versao"
+description = "Denies the app_versao command without any pre-configured scope."
+commands.deny = ["app_versao"]

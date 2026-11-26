@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-aba-ativa"
+description = "Enables the aba_ativa command without any pre-configured scope."
+commands.allow = ["aba_ativa"]
+
+[[permission]]
+identifier = "deny-aba-ativa"
+description = "Denies the aba_ativa command without any pre-configured scope."
+commands.deny = ["aba_ativa"]

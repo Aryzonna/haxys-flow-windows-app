@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-manutencao-limpar-cache"
+description = "Enables the app_manutencao_limpar_cache command without any pre-configured scope."
+commands.allow = ["app_manutencao_limpar_cache"]
+
+[[permission]]
+identifier = "deny-app-manutencao-limpar-cache"
+description = "Denies the app_manutencao_limpar_cache command without any pre-configured scope."
+commands.deny = ["app_manutencao_limpar_cache"]

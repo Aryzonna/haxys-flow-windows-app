@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-ajustes-ler"
+description = "Enables the app_ajustes_ler command without any pre-configured scope."
+commands.allow = ["app_ajustes_ler"]
+
+[[permission]]
+identifier = "deny-app-ajustes-ler"
+description = "Denies the app_ajustes_ler command without any pre-configured scope."
+commands.deny = ["app_ajustes_ler"]

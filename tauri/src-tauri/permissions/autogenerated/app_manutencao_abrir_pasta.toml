@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-manutencao-abrir-pasta"
+description = "Enables the app_manutencao_abrir_pasta command without any pre-configured scope."
+commands.allow = ["app_manutencao_abrir_pasta"]
+
+[[permission]]
+identifier = "deny-app-manutencao-abrir-pasta"
+description = "Denies the app_manutencao_abrir_pasta command without any pre-configured scope."
+commands.deny = ["app_manutencao_abrir_pasta"]

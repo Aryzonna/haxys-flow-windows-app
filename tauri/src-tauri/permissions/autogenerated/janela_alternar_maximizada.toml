@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-janela-alternar-maximizada"
+description = "Enables the janela_alternar_maximizada command without any pre-configured scope."
+commands.allow = ["janela_alternar_maximizada"]
+
+[[permission]]
+identifier = "deny-janela-alternar-maximizada"
+description = "Denies the janela_alternar_maximizada command without any pre-configured scope."
+commands.deny = ["janela_alternar_maximizada"]

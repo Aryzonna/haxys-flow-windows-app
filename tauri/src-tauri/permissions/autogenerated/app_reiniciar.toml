@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-reiniciar"
+description = "Enables the app_reiniciar command without any pre-configured scope."
+commands.allow = ["app_reiniciar"]
+
+[[permission]]
+identifier = "deny-app-reiniciar"
+description = "Denies the app_reiniciar command without any pre-configured scope."
+commands.deny = ["app_reiniciar"]

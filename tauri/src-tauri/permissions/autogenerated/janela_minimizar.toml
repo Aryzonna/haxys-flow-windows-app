@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-janela-minimizar"
+description = "Enables the janela_minimizar command without any pre-configured scope."
+commands.allow = ["janela_minimizar"]
+
+[[permission]]
+identifier = "deny-janela-minimizar"
+description = "Denies the janela_minimizar command without any pre-configured scope."
+commands.deny = ["janela_minimizar"]

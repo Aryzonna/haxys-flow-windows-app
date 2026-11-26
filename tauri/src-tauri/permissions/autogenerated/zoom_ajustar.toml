@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-zoom-ajustar"
+description = "Enables the zoom_ajustar command without any pre-configured scope."
+commands.allow = ["zoom_ajustar"]
+
+[[permission]]
+identifier = "deny-zoom-ajustar"
+description = "Denies the zoom_ajustar command without any pre-configured scope."
+commands.deny = ["zoom_ajustar"]

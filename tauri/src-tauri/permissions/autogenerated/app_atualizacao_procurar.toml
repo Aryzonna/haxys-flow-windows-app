@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-atualizacao-procurar"
+description = "Enables the app_atualizacao_procurar command without any pre-configured scope."
+commands.allow = ["app_atualizacao_procurar"]
+
+[[permission]]
+identifier = "deny-app-atualizacao-procurar"
+description = "Denies the app_atualizacao_procurar command without any pre-configured scope."
+commands.deny = ["app_atualizacao_procurar"]

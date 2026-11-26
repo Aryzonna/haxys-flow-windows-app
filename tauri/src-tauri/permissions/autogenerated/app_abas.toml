@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-abas"
+description = "Enables the app_abas command without any pre-configured scope."
+commands.allow = ["app_abas"]
+
+[[permission]]
+identifier = "deny-app-abas"
+description = "Denies the app_abas command without any pre-configured scope."
+commands.deny = ["app_abas"]

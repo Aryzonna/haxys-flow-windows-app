@@ -1,0 +1,48 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Haxys Flow (Tauri)",
+  "version": "0.1.0",
+  "identifier": "com.haxys.tauri",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Haxys",
+    "shortDescription": "Haxys Flow — ERP para agências",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "displayLanguageSelector": false,
+        "languages": ["PortugueseBR"]
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMzNjNDMTJFMEFBQzIzRTUKUldUbEk2d0tMc0ZqTTVySjBQbGlIdGFkZ3VETHFTaUx4UG1DODdCcjc5eXgyYUV2TThtTC9hR1AK",
+      "endpoints": [
+        "https://github.com/Aryzonna/haxys-flow-windows-app/releases/latest/download/latest-tauri.json"
+      ]
+    }
+  }
+}

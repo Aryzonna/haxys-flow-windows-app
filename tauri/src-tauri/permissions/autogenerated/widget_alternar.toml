@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-widget-alternar"
+description = "Enables the widget_alternar command without any pre-configured scope."
+commands.allow = ["widget_alternar"]
+
+[[permission]]
+identifier = "deny-widget-alternar"
+description = "Denies the widget_alternar command without any pre-configured scope."
+commands.deny = ["widget_alternar"]

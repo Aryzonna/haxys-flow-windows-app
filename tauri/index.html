@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Haxys Flow</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <!-- `data-tauri-drag-region` na barra e no espaçador, e só neles: o drag.js do Tauri
+         considera região de arrasto apenas o elemento que tem o atributo, e BUTTON já bloqueia
+         o arrasto sozinho. É o inverso do Electron, onde tudo herda `-webkit-app-region: drag`
+         do pai e cada botão precisa marcar `no-drag` de volta. -->
+    <div class="titlebar" data-tauri-drag-region>
+      <div id="tabs" class="tabs"></div>
+      <div class="spacer" data-tauri-drag-region></div>
+
+      <button id="atualizar" class="atualizar" title="Instalar a atualização e reiniciar">
+        Atualizar o App
+      </button>
+
+      <button id="recarregar" class="ctl icone" title="Recarregar a aba (Ctrl+R)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+      </button>
+
+      <div class="controls">
+        <button id="min" class="ctl" title="Minimizar" aria-label="Minimizar">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor" stroke-width="1"/></svg>
+        </button>
+        <button id="max" class="ctl" title="Maximizar" aria-label="Maximizar">
+          <svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1"/></svg>
+        </button>
+        <button id="close" class="ctl close" title="Fechar" aria-label="Fechar">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1"/></svg>
+        </button>
+      </div>
+    </div>
+  </body>
+</html>

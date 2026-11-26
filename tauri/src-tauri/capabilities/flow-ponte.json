@@ -1,0 +1,46 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "flow-ponte",
+  "description": "A API de ajustes do app (window.haxys.app), alcançável APENAS pela origem do Flow.",
+
+  "//": [
+    "ESTE ARQUIVO É O `ehPedidoDoFlow` DO ELECTRON, VIRADO DADO.",
+    "",
+    "No app Electron o mesmo preload roda nas cinco abas, então `settings.js` precisa de uma",
+    "função conferindo a origem em CADA handler de IPC — código que alguém tem que lembrar de",
+    "escrever em todo handler novo, e cujo esquecimento não quebra nada visivelmente: só abre",
+    "'apagar sessão' e 'trocar o atalho global' para um script do gemini.google.com.",
+    "",
+    "Aqui a conferência é do runtime. `remote.urls` diz quais origens podem invocar, e o Tauri",
+    "recusa antes de o comando existir — o padrão para origem remota é NEGAR tudo, e este",
+    "arquivo é a única exceção. Um comando novo declarado no build.rs e esquecido aqui nasce",
+    "inalcançável pela web, que é o lado seguro do erro.",
+    "",
+    "`local: false` porque esta capability existe só para a web: a webview `chrome`, que é",
+    "local, tem o recorte dela em default.json e não deve herdar estes comandos."
+  ],
+
+  "local": false,
+  "remote": {
+    "urls": ["https://flow2.haxys.com.br/*"]
+  },
+  "webviews": ["haxys"],
+  "permissions": [
+    "allow-abrir-externo",
+    "allow-app-versao",
+    "allow-app-abas",
+    "allow-app-ajustes-ler",
+    "allow-app-ajustes-gravar",
+    "allow-app-atualizacao-procurar",
+    "allow-app-atualizacao-instalar",
+    "allow-app-manutencao-limpar-cache",
+    "allow-app-manutencao-sair-das-contas",
+    "allow-app-manutencao-abrir-pasta",
+    "allow-app-manutencao-abrir-log",
+    "allow-app-manutencao-limpar-log",
+    "allow-app-reiniciar",
+    "allow-janela-minimizar",
+    "allow-janela-fechar",
+    "allow-aba-trocar"
+  ]
+}

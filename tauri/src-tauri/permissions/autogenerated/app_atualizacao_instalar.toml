@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-atualizacao-instalar"
+description = "Enables the app_atualizacao_instalar command without any pre-configured scope."
+commands.allow = ["app_atualizacao_instalar"]
+
+[[permission]]
+identifier = "deny-app-atualizacao-instalar"
+description = "Denies the app_atualizacao_instalar command without any pre-configured scope."
+commands.deny = ["app_atualizacao_instalar"]
