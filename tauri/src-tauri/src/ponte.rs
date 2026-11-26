@@ -66,7 +66,7 @@ impl Ok0 {
 // ── Janela e abas ────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn janela_minimizar(app: AppHandle<Wry>) {
+pub async fn janela_minimizar(app: AppHandle<Wry>) {
     if let Some(j) = app.get_window("main") {
         let _ = j.minimize();
     }
@@ -74,12 +74,12 @@ pub fn janela_minimizar(app: AppHandle<Wry>) {
 
 /// Fecha PELA REGRA do ajuste, não à força: o X da barra é o mesmo caminho do X do sistema.
 #[tauri::command]
-pub fn janela_fechar(app: AppHandle<Wry>) {
+pub async fn janela_fechar(app: AppHandle<Wry>) {
     crate::fechar_janela_principal(&app);
 }
 
 #[tauri::command]
-pub fn janela_alternar_maximizada(app: AppHandle<Wry>) {
+pub async fn janela_alternar_maximizada(app: AppHandle<Wry>) {
     if let Some(j) = app.get_window("main") {
         let _ = j
             .is_maximized()
@@ -88,13 +88,13 @@ pub fn janela_alternar_maximizada(app: AppHandle<Wry>) {
 }
 
 #[tauri::command]
-pub fn aba_trocar(app: AppHandle<Wry>, nome: String) {
+pub async fn aba_trocar(app: AppHandle<Wry>, nome: String) {
     abas::trocar(&app, &nome);
 }
 
 /// O × de uma aba do Flow, na barra. A última aba do Flow não fecha (`pode_fechar`).
 #[tauri::command]
-pub fn aba_fechar(app: AppHandle<Wry>, id: String) {
+pub async fn aba_fechar(app: AppHandle<Wry>, id: String) {
     abas::fechar_aba_do_flow(&app, &id);
 }
 
@@ -104,7 +104,7 @@ pub fn aba_fechar(app: AppHandle<Wry>, id: String) {
 /// ATIVA e não recebe endereço. O pior que um script hostil consegue é abrir a raiz do Flow
 /// numa aba nova ou trocar de aba — o mesmo que a pessoa faz com o teclado.
 #[tauri::command]
-pub fn aba_tecla(app: AppHandle<Wry>, acao: String) {
+pub async fn aba_tecla(app: AppHandle<Wry>, acao: String) {
     match acao.as_str() {
         "nova" => {
             abas::abrir_aba_do_flow(&app, None, None, true);
@@ -123,7 +123,7 @@ pub fn aba_tecla(app: AppHandle<Wry>, acao: String) {
 /// esses cliques antes do motor porque o WebView2 não conta qual foi o clique. Só a origem do
 /// Flow chama, e o endereço precisa ser do Flow (conferido em `abrir_aba_do_flow`).
 #[tauri::command]
-pub fn aba_abrir(webview: tauri::Webview<Wry>, app: AppHandle<Wry>, url: String, na_frente: bool) {
+pub async fn aba_abrir(webview: tauri::Webview<Wry>, app: AppHandle<Wry>, url: String, na_frente: bool) {
     let Ok(url) = url.parse::<tauri::Url>() else { return };
     let depois_de = Some(webview.label().to_string()).filter(|l| crate::abas_do_flow::eh_aba_do_flow(l));
     abas::abrir_aba_do_flow(&app, Some(url), depois_de, na_frente);
@@ -131,7 +131,7 @@ pub fn aba_abrir(webview: tauri::Webview<Wry>, app: AppHandle<Wry>, url: String,
 
 /// F12 / Ctrl+Shift+I.
 #[tauri::command]
-pub fn aba_devtools(app: AppHandle<Wry>) {
+pub async fn aba_devtools(app: AppHandle<Wry>) {
     abas::devtools_da_ativa(&app.state::<Abas>());
 }
 
@@ -147,19 +147,19 @@ pub fn aba_ativa(app: AppHandle<Wry>) -> String {
 /// (`zoom_hotkeys_enabled(false)`) — ele mudaria a página por fora do nosso ajuste, e o valor
 /// voltaria sozinho na próxima carga, parecendo que não salvou.
 #[tauri::command]
-pub fn zoom_ajustar(app: AppHandle<Wry>, passo: f64) {
+pub async fn zoom_ajustar(app: AppHandle<Wry>, passo: f64) {
     abas::ajustar_zoom_da_ativa(&app.state::<Abas>(), passo);
 }
 
 /// Ctrl+R / F5 (e, com `semCache`, Ctrl+Shift+R / Shift+F5). Recarrega a ABA, nunca a janela:
 /// a barra de título é uma webview irmã, e recarregar a janela a apagaria.
 #[tauri::command]
-pub fn aba_recarregar(app: AppHandle<Wry>, sem_cache: Option<bool>) {
+pub async fn aba_recarregar(app: AppHandle<Wry>, sem_cache: Option<bool>) {
     abas::recarregar_ativa(&app.state::<Abas>(), sem_cache.unwrap_or(false));
 }
 
 #[tauri::command]
-pub fn abrir_externo(app: AppHandle<Wry>, url: String) {
+pub async fn abrir_externo(app: AppHandle<Wry>, url: String) {
     crate::abrir_no_sistema(&app, &url);
 }
 
@@ -194,7 +194,7 @@ pub fn app_ajustes_ler() -> Ajustes {
 }
 
 #[tauri::command]
-pub fn app_ajustes_gravar(
+pub async fn app_ajustes_gravar(
     app: AppHandle<Wry>,
     chave: String,
     valor: Value,
@@ -310,7 +310,7 @@ pub fn jarvis_console(nivel: String, mensagem: String) {
 /// onde o botão foi clicado. Por isso o app se relança em seguida: deixar as abas de pé com a
 /// sessão apagada mostraria telas de erro e nenhuma explicação. O aviso é dado na tela, antes.
 #[tauri::command]
-pub fn app_manutencao_sair_das_contas(app: AppHandle<Wry>) -> Ok0 {
+pub async fn app_manutencao_sair_das_contas(app: AppHandle<Wry>) -> Ok0 {
     if let Some((_, v)) = app.webviews().into_iter().next() {
         let _ = v.clear_all_browsing_data();
     }
@@ -344,7 +344,7 @@ pub fn app_manutencao_limpar_log() -> Ok0 {
 }
 
 #[tauri::command]
-pub fn app_reiniciar(app: AppHandle<Wry>) -> Ok0 {
+pub async fn app_reiniciar(app: AppHandle<Wry>) -> Ok0 {
     crate::marcar_saindo(&app);
     app.restart();
 }
@@ -360,7 +360,7 @@ fn abrir_caminho(app: &AppHandle<Wry>, caminho: &str) -> Ok0 {
 // ── Widget (chamado pela bandeja e pelo atalho, exposto para simetria) ──
 
 #[tauri::command]
-pub fn widget_alternar(app: AppHandle<Wry>) {
+pub async fn widget_alternar(app: AppHandle<Wry>) {
     widget::alternar(&app);
 }
 

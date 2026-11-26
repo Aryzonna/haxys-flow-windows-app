@@ -208,6 +208,8 @@ fn criar_view(
     };
     let flow = eh_aba_do_flow(id);
 
+    // Todo aviso do motor abaixo reage por `crate::depois`: mexer em webview DENTRO do aviso
+    // trava o app (ver o comentário de `depois`).
     let app = janela.app_handle().clone();
     let origem = id.to_string();
     let app_janela_nova = app.clone();
@@ -224,54 +226,60 @@ fn criar_view(
         .devtools(true)
         .on_navigation(move |url| {
             if navegacao::eh_login(url) {
-                crate::login::abrir_popup(&app, url.clone(), origem.clone());
+                let (url, origem) = (url.clone(), origem.clone());
+                crate::depois(&app, move |app| crate::login::abrir_popup(app, url, origem));
                 return false;
             }
             if navegacao::permitida(url) {
                 return true;
             }
             // Fora da lista abre no navegador do sistema, e a aba fica onde estava.
-            crate::abrir_no_sistema(&app, url.as_str());
+            let url = url.to_string();
+            crate::depois(&app, move |app| crate::abrir_no_sistema(app, &url));
             false
         })
         .on_new_window(move |url, _| {
-            // Criar a aba DEPOIS: este aviso vem de dentro de um evento do motor, e montar uma
-            // webview nova ali dentro é pedir para travar.
-            let app = app_janela_nova.clone();
             let id = id_janela_nova.clone();
-            let _ = app_janela_nova.run_on_main_thread(move || pedir_janela_nova(&app, &id, url));
+            crate::depois(&app_janela_nova, move |app| pedir_janela_nova(app, &id, url));
             NewWindowResponse::Deny
         })
-        .on_page_load(move |view, carga| match carga.event() {
-            // Documento novo: os atalhos do copiloto que a página antiga pediu morreram com ela.
-            // (Troca de tela do roteador do Next não passa aqui — não é documento novo.)
-            PageLoadEvent::Started => atalhos::soltar_do_copiloto(&app_carga, view.label()),
-            PageLoadEvent::Finished => {
-                // O zoom é reaplicado a cada carga, como no Electron.
-                aplicar_zoom(&app_carga.state::<Abas>(), view.label());
-                // Uma aba do Flow carregou (talvez logo depois do login): se a escuta escondida
-                // estava fora, tenta já.
-                if eh_aba_do_flow(view.label()) {
-                    jarvis::recarregar(&app_carga);
+        .on_page_load(move |view, carga| {
+            let rotulo = view.label().to_string();
+            match carga.event() {
+                // Documento novo: os atalhos do copiloto que a página antiga pediu morreram com
+                // ela. (Troca de tela do roteador do Next não passa aqui — não é documento novo.)
+                PageLoadEvent::Started => {
+                    crate::depois(&app_carga, move |app| atalhos::soltar_do_copiloto(app, &rotulo))
                 }
+                PageLoadEvent::Finished => crate::depois(&app_carga, move |app| {
+                    // O zoom é reaplicado a cada carga, como no Electron.
+                    aplicar_zoom(&app.state::<Abas>(), &rotulo);
+                    // Uma aba do Flow carregou (talvez logo depois do login): se a escuta
+                    // escondida estava fora, tenta já.
+                    if eh_aba_do_flow(&rotulo) {
+                        jarvis::recarregar(app);
+                    }
+                }),
             }
         });
 
     if flow {
         construtor = construtor.on_document_title_changed(move |view, titulo| {
-            let nome = regras::nome_da_aba(&titulo);
-            let abas = app_titulo.state::<Abas>();
-            let mudou = abas.com(|e| {
-                if e.nomes.get(view.label()) == Some(&nome) {
-                    false
-                } else {
-                    e.nomes.insert(view.label().to_string(), nome);
-                    true
+            let rotulo = view.label().to_string();
+            crate::depois(&app_titulo, move |app| {
+                let nome = regras::nome_da_aba(&titulo);
+                let mudou = app.state::<Abas>().com(|e| {
+                    if e.nomes.get(&rotulo) == Some(&nome) || !e.views.contains_key(&rotulo) {
+                        false
+                    } else {
+                        e.nomes.insert(rotulo.clone(), nome);
+                        true
+                    }
+                });
+                if mudou {
+                    redesenhar_barra(app);
                 }
             });
-            if mudou {
-                redesenhar_barra(&app_titulo);
-            }
         });
     }
 

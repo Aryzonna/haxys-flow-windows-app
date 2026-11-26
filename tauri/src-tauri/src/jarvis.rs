@@ -108,7 +108,8 @@ fn abrir(app: &AppHandle<Wry>) {
             if navegacao::permitida(destino) {
                 return true;
             }
-            crate::abrir_no_sistema(&app_nav, destino.as_str());
+            let url = destino.to_string();
+            crate::depois(&app_nav, move |app| crate::abrir_no_sistema(app, &url));
             false
         })
         // Nada de abrir janela nova a partir daqui.
@@ -128,9 +129,8 @@ fn abrir(app: &AppHandle<Wry>) {
 
     let app_vigia = app.clone();
     webview2::vigiar(&webview, move |ocorrencia| {
-        let app = app_vigia.clone();
         // Reagir FORA do evento do motor: recarregar ou destruir a janela dentro dele trava.
-        let _ = app_vigia.run_on_main_thread(move || match ocorrencia {
+        crate::depois(&app_vigia, move |app| match ocorrencia {
             Ocorrencia::Carregou(endereco) => {
                 if eh_da_escuta(&endereco) {
                     com(|e| {
@@ -140,14 +140,14 @@ fn abrir(app: &AppHandle<Wry>) {
                     log_info!("[Jarvis] tela escondida no ar");
                 } else {
                     // Sem sessão o Flow manda para o login.
-                    agendar(&app, &format!("parou em {endereco}"));
+                    agendar(app, &format!("parou em {endereco}"));
                 }
             }
-            Ocorrencia::Falhou(codigo) => agendar(&app, &format!("falha {codigo}")),
+            Ocorrencia::Falhou(codigo) => agendar(app, &format!("falha {codigo}")),
             // 0, 1 e 2: o navegador, a página ou a página travada. Os outros (iframe, GPU,
             // utilitários) o motor refaz sozinho e a página continua viva.
             Ocorrencia::ProcessoCaiu(tipo) if tipo <= 2 => {
-                agendar(&app, &format!("processo caiu ({tipo})"));
+                agendar(app, &format!("processo caiu ({tipo})"));
                 if let Some(j) = app.get_webview_window(ROTULO) {
                     let _ = j.destroy();
                 }
@@ -160,7 +160,7 @@ fn abrir(app: &AppHandle<Wry>) {
     janela.on_window_event(move |evento| {
         if let WindowEvent::Destroyed = evento {
             if !com(|e| e.encerrado) {
-                agendar(&app_fechou, "janela fechada");
+                crate::depois(&app_fechou, |app| agendar(app, "janela fechada"));
             }
         }
     });
@@ -199,8 +199,7 @@ fn agendar(app: &AppHandle<Wry>, motivo: &str) {
     std::thread::spawn(move || {
         std::thread::sleep(espera);
         if com(|e| e.geracao == geracao && !e.encerrado) {
-            let app2 = app.clone();
-            let _ = app.run_on_main_thread(move || carregar(&app2));
+            crate::depois(&app, carregar);
         }
     });
 }

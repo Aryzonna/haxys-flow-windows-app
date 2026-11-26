@@ -41,24 +41,19 @@ pub fn abrir_popup(app: &AppHandle<Wry>, url: Url, aba_de_origem: String) {
                 return true;
             }
 
-            fechar(&app_para_guarda);
-
-            if let Some(view) = app_para_guarda
-                .webview_windows()
-                .into_iter()
-                .find(|(rotulo, _)| rotulo == "main")
-                .map(|(_, w)| w)
-            {
-                let _ = view.set_focus();
-            }
-            if let Some(aba) = app_para_guarda
-                .webviews()
-                .into_iter()
-                .find(|(rotulo, _)| rotulo == &aba_de_origem)
-                .map(|(_, v)| v)
-            {
-                let _ = aba.navigate(destino.clone());
-            }
+            // Fechar e navegar DEPOIS: isto é um aviso do motor (ver `crate::depois`).
+            let destino = destino.clone();
+            let aba_de_origem = aba_de_origem.clone();
+            crate::depois(&app_para_guarda, move |app| {
+                fechar(app);
+                if let Some(janela) = app.get_window("main") {
+                    let _ = janela.set_focus();
+                }
+                if let Some(aba) = app.get_webview(&aba_de_origem) {
+                    let _ = aba.navigate(destino);
+                    let _ = aba.set_focus();
+                }
+            });
             false
         });
 

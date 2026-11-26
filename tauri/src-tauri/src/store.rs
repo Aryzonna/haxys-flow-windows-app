@@ -93,27 +93,38 @@ fn ler_bounds(chave: &str, padrao: Bounds) -> Bounds {
         .unwrap_or(padrao)
 }
 
+/// Minimizada, a janela do Windows vai para (-32000, -32000) com 160x28. Gravar isso faz o app
+/// renascer fora da tela, do tamanho de um botão — parece que não abriu. Medido em 26/11/2026.
+fn bounds_validos(b: &Bounds) -> bool {
+    let fora = |p: Option<f64>| p.map(|v| v <= -10_000.0).unwrap_or(false);
+    b.width >= 400.0 && b.height >= 300.0 && !fora(b.x) && !fora(b.y)
+}
+
 pub fn main_bounds() -> Bounds {
-    ler_bounds(
-        "mainWindowBounds",
-        Bounds { width: 1280.0, height: 800.0, x: None, y: None },
-    )
+    let padrao = Bounds { width: 1280.0, height: 800.0, x: None, y: None };
+    let b = ler_bounds("mainWindowBounds", padrao);
+    if bounds_validos(&b) { b } else { padrao }
 }
 
 pub fn set_main_bounds(b: Bounds) {
+    if !bounds_validos(&b) {
+        return;
+    }
     if let Ok(v) = serde_json::to_value(b) {
         set("mainWindowBounds", v);
     }
 }
 
 pub fn widget_bounds() -> Bounds {
-    ler_bounds(
-        "widgetBounds",
-        Bounds { width: 420.0, height: 620.0, x: None, y: None },
-    )
+    let padrao = Bounds { width: 420.0, height: 620.0, x: None, y: None };
+    let b = ler_bounds("widgetBounds", padrao);
+    if bounds_validos(&b) { b } else { padrao }
 }
 
 pub fn set_widget_bounds(b: Bounds) {
+    if !bounds_validos(&b) {
+        return;
+    }
     if let Ok(v) = serde_json::to_value(b) {
         set("widgetBounds", v);
     }

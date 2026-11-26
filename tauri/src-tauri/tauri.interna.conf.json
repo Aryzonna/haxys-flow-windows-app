@@ -24,7 +24,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/Aryzonna/haxys-flow-windows-app/releases/latest/download/interna-tauri.json"
+        "https://github.com/Aryzonna/haxys-flow-windows-app/releases/download/tauri-canal/interna-tauri.json"
       ]
     }
   }

@@ -47,6 +47,22 @@ pub fn esta_saindo(_app: &AppHandle<Wry>) -> bool {
     SAINDO.load(Ordering::SeqCst)
 }
 
+/// Roda `f` na thread principal, DEPOIS — nunca dentro de quem chamou.
+///
+/// Toda reação a evento do motor (título mudou, carga terminou, pedido de janela nova, processo
+/// caiu) passa por aqui. Esses avisos chegam na thread principal com o Tauri no meio do que
+/// estava fazendo, e mexer em webview ali dentro trava o app inteiro. `run_on_main_thread`
+/// sozinho NÃO adia: chamado da própria thread principal, ele executa na hora
+/// (`send_user_message` no tauri-runtime-wry). Por isso o pulo por outra thread, que faz o pedido
+/// entrar na fila de eventos.
+pub fn depois(app: &AppHandle<Wry>, f: impl FnOnce(&AppHandle<Wry>) + Send + 'static) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let alvo = app.clone();
+        let _ = app.run_on_main_thread(move || f(&alvo));
+    });
+}
+
 pub fn abrir_no_sistema(app: &AppHandle<Wry>, url: &str) {
     use tauri_plugin_opener::OpenerExt;
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -208,8 +224,12 @@ pub fn run() {
             );
 
             let janela = montar_janela(app.handle())?;
-            abas::criar_chrome(&janela)?;
+            // As abas ANTES da barra: a barra pede a lista assim que carrega, e com as abas ainda
+            // por nascer ela se desenharia vazia.
             abas::montar(&janela, &app.state::<Abas>());
+            log_info!("[arranque] abas montadas: {:?}", app.state::<Abas>().ordem_da_barra());
+            abas::criar_chrome(&janela)?;
+            abas::reposicionar(&janela, &app.state::<Abas>());
 
             bandeja::criar(app.handle())?;
             atalhos::registrar(app.handle());
@@ -292,7 +312,7 @@ fn montar_janela(app: &AppHandle<Wry>) -> tauri::Result<tauri::Window<Wry>> {
 }
 
 fn gravar_bounds(janela: &tauri::Window<Wry>) {
-    if janela.is_maximized().unwrap_or(false) {
+    if janela.is_maximized().unwrap_or(false) || janela.is_minimized().unwrap_or(false) {
         return;
     }
     let escala = janela.scale_factor().unwrap_or(1.0);

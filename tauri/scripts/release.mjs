@@ -17,7 +17,15 @@
  */
 
 import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync, readdirSync, existsSync } from "node:fs";
+import {
+  readFileSync,
+  writeFileSync,
+  readdirSync,
+  existsSync,
+  copyFileSync,
+  mkdirSync,
+  rmSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25,6 +33,9 @@ const raiz = join(dirname(fileURLToPath(import.meta.url)), "..");
 const saida = join(raiz, "dist-instaladores");
 const REPO = "Aryzonna/haxys-flow-windows-app";
 const ALVO = "windows-x86_64";
+/** A release fixa onde moram os manifestos (ver o comentário em `main`). Os endpoints em
+ *  tauri.conf.json e tauri.interna.conf.json apontam para ela. */
+const TAG_DO_CANAL = "tauri-canal";
 
 const CANAIS = {
   publica: "latest-tauri.json",
@@ -89,10 +100,19 @@ function main() {
   // não anunciar uma data anterior à da release.
   const pubDate = new Date().toISOString();
 
-  const paraSubir = [];
+  // Os arquivos vão para a release com o nome FINAL copiados para uma pasta à parte: o
+  // `arquivo#rótulo` do `gh` muda só o rótulo exibido, não o nome do arquivo — as duas edições
+  // subiriam com o mesmo nome e a segunda substituiria a primeira.
+  const preparo = join(saida, "_subir");
+  rmSync(preparo, { recursive: true, force: true });
+  mkdirSync(preparo, { recursive: true });
+
+  const instaladores = [];
+  const manifestos = [];
   for (const p of pacotes) {
     const assinatura = readFileSync(join(p.pasta, p.sig), "utf8").trim();
     const zipNaRelease = nomeNaRelease(p.edicao, p.zip);
+    const exeNaRelease = nomeNaRelease(p.edicao, p.exe);
 
     const manifesto = {
       version: versao,
@@ -106,27 +126,53 @@ function main() {
       },
     };
 
-    const caminho = join(p.pasta, CANAIS[p.edicao]);
+    copyFileSync(join(p.pasta, p.exe), join(preparo, exeNaRelease));
+    copyFileSync(join(p.pasta, p.zip), join(preparo, zipNaRelease));
+    const caminho = join(preparo, CANAIS[p.edicao]);
     writeFileSync(caminho, JSON.stringify(manifesto, null, 2));
 
-    paraSubir.push(
-      `${join(p.pasta, p.exe)}#${nomeNaRelease(p.edicao, p.exe)}`,
-      `${join(p.pasta, p.zip)}#${zipNaRelease}`,
-      `${caminho}#${CANAIS[p.edicao]}`,
-    );
+    instaladores.push(join(preparo, exeNaRelease), join(preparo, zipNaRelease));
+    manifestos.push(caminho);
   }
 
-  console.log(`Publicando ${tag} com ${paraSubir.length} arquivos…`);
+  // ── A RELEASE DO TAURI NUNCA PODE SER A "MAIS RECENTE" DO REPOSITÓRIO ──
+  // O repositório é o mesmo do app Electron, e o atualizador do Electron procura o `latest.yml`
+  // na release mais recente. Uma release do Tauri publicada como normal viraria a mais recente,
+  // o Electron não acharia o arquivo dele lá e TODOS os apps Electron instalados parariam de
+  // atualizar, em silêncio. Por isso a versão sai como PRÉ-RELEASE, e os manifestos moram numa
+  // release fixa (`tauri-canal`, também pré-release) que é sobrescrita a cada publicação.
+  console.log(`Publicando ${tag} (pré-release) com ${instaladores.length} arquivos…`);
   sh(
-    `gh release create ${tag} --repo ${REPO} --title "Haxys Flow (Tauri) ${versao}" ` +
-      `--notes ${JSON.stringify(notas)} ${paraSubir.map((a) => JSON.stringify(a)).join(" ")}`,
+    `gh release create ${tag} --repo ${REPO} --prerelease --title "Haxys Flow (Tauri) ${versao}" ` +
+      `--notes ${JSON.stringify(notas)} ${instaladores.map((a) => JSON.stringify(a)).join(" ")}`,
+    { stdio: "inherit" },
+  );
+
+  let canalExiste = true;
+  try {
+    sh(`gh release view ${TAG_DO_CANAL} --repo ${REPO}`, { stdio: "pipe" });
+  } catch {
+    canalExiste = false;
+  }
+  if (!canalExiste) {
+    sh(
+      `gh release create ${TAG_DO_CANAL} --repo ${REPO} --prerelease ` +
+        `--title "Canal de atualização do app Tauri" ` +
+        `--notes "Não apagar: os apps Tauri instalados leem daqui o manifesto da versão nova."`,
+      { stdio: "inherit" },
+    );
+  }
+  // Por último, de propósito: o app só enxerga a versão nova quando o instalador já está no ar.
+  sh(
+    `gh release upload ${TAG_DO_CANAL} --repo ${REPO} --clobber ` +
+      manifestos.map((a) => JSON.stringify(a)).join(" "),
     { stdio: "inherit" },
   );
 
   console.log(`\nPronto. Conferir o que cada app instalado enxerga:`);
   for (const [edicao, arquivo] of Object.entries(CANAIS)) {
     console.log(
-      `  ${edicao}: curl -sL https://github.com/${REPO}/releases/latest/download/${arquivo}`,
+      `  ${edicao}: curl -sL https://github.com/${REPO}/releases/download/${TAG_DO_CANAL}/${arquivo}`,
     );
   }
 }
