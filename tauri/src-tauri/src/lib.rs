@@ -9,16 +9,19 @@
 //! `abas.rs`.
 
 mod abas;
+mod abas_do_flow;
 mod atalhos;
 mod atualizador;
 mod bandeja;
 mod edicao;
+mod jarvis;
 mod log;
 mod login;
 mod navegacao;
 mod ponte;
 mod settings;
 mod store;
+mod webview2;
 mod widget;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,8 +37,10 @@ use abas::Abas;
 static ARRANQUE_AUTOMATICO: AtomicBool = AtomicBool::new(false);
 static SAINDO: AtomicBool = AtomicBool::new(false);
 
-pub fn marcar_saindo(_app: &AppHandle<Wry>) {
+pub fn marcar_saindo(app: &AppHandle<Wry>) {
     SAINDO.store(true, Ordering::SeqCst);
+    // Antes de as janelas fecharem: a escuta escondida não pode se reagendar no caminho.
+    jarvis::encerrar(app);
 }
 
 pub fn esta_saindo(_app: &AppHandle<Wry>) -> bool {
@@ -100,12 +105,26 @@ pub fn run() {
     // A leitura do disco aqui é direta (o `store` ainda não subiu, porque depende do diretório
     // de dados que só o `setup` conhece) — é o mesmo ovo-e-galinha do `disableHardwareAcceleration`
     // no lado Electron, resolvido do mesmo jeito: ler cru, uma vez, antes de tudo.
+    //
+    // O MESMO conjunto vale para todas as webviews: elas dividem um perfil, e o WebView2 recusa
+    // criar uma webview com argumentos diferentes dos do perfil já aberto.
+    //
+    // `--autoplay-policy` é da escuta escondida do Jarvis, que fala sem ninguém clicar nela. No
+    // Electron isso era só daquela janela; aqui é argumento do navegador e vale para todas as
+    // abas — não há como ligar numa só.
+    //
+    // O que já vier na variável é mantido: é por ela que se liga `--remote-debugging-port` para
+    // inspecionar o app instalado (inclusive a janela escondida do Jarvis).
+    let mut argumentos = vec!["--autoplay-policy=no-user-gesture-required".to_string()];
     if aceleracao_desligada_no_disco() {
-        std::env::set_var(
-            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-            "--disable-gpu --disable-gpu-compositing",
-        );
+        argumentos.extend(["--disable-gpu".to_string(), "--disable-gpu-compositing".to_string()]);
     }
+    if let Ok(de_fora) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+        if !de_fora.trim().is_empty() {
+            argumentos.push(de_fora);
+        }
+    }
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", argumentos.join(" "));
 
     tauri::Builder::default()
         // Precisa ser o PRIMEIRO plugin, por exigência do próprio: é ele que intercepta a
@@ -146,6 +165,13 @@ pub fn run() {
             ponte::janela_alternar_maximizada,
             ponte::aba_trocar,
             ponte::aba_ativa,
+            ponte::aba_fechar,
+            ponte::aba_tecla,
+            ponte::aba_abrir,
+            ponte::aba_devtools,
+            ponte::app_jarvis_escondido,
+            ponte::app_copiloto_atalhos,
+            ponte::jarvis_console,
             ponte::zoom_ajustar,
             ponte::aba_recarregar,
             ponte::abrir_externo,
@@ -199,6 +225,8 @@ pub fn run() {
             }
 
             aplicar_modo_de_arranque(&janela, &ajustes.start_mode);
+
+            jarvis::iniciar(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!())

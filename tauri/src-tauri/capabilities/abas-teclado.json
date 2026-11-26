@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "abas-teclado",
-  "description": "Zoom e recarregar pela tecla, nas cinco abas — inclusive nas de terceiro.",
+  "description": "Zoom, recarregar, DevTools e as teclas de aba (Ctrl+T/W/Tab), em todas as abas — inclusive nas de terceiro.",
 
   "//": [
     "POR QUE ISTO É UMA CAPABILITY SEPARADA, E NÃO UMA LINHA NA `flow-ponte`.",
@@ -28,6 +28,11 @@
       "https://labs.google/*"
     ]
   },
-  "webviews": ["haxys", "haxyshub", "haxyscore", "gemini", "googleflow"],
-  "permissions": ["allow-zoom-ajustar", "allow-aba-recarregar"]
+  "webviews": ["haxys", "haxys:*", "haxyshub", "haxyscore", "gemini", "googleflow"],
+  "permissions": [
+    "allow-zoom-ajustar",
+    "allow-aba-recarregar",
+    "allow-aba-tecla",
+    "allow-aba-devtools"
+  ]
 }

@@ -16,23 +16,37 @@ body {
   box-sizing: border-box;
 }
 
+.logo {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+  flex-shrink: 0;
+  margin-right: 6px;
+}
+
+/* As abas encolhem quando são muitas, em vez de empurrar os botões da direita para fora. */
 .tabs {
   display: flex;
   align-items: center;
   gap: 2px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
 }
 
 .spacer {
   flex: 1;
   align-self: stretch;
+  min-width: 24px;
 }
 
 .tab {
-  border: none;
-  outline: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  box-sizing: border-box;
   background: transparent;
   color: rgba(232, 234, 237, 0.55);
-  font-family: inherit;
   font-size: 12.5px;
   font-weight: 400;
   padding: 5px 14px;
@@ -42,6 +56,58 @@ body {
   line-height: 18px;
   transition: all 0.15s ease;
   white-space: nowrap;
+  min-width: 0;
+  max-width: 200px;
+  flex: 0 1 auto;
+  user-select: none;
+}
+
+.tab .nome {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.tab .fechar,
+.nova {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  cursor: pointer;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.tab .fechar {
+  width: 16px;
+  height: 16px;
+  font-size: 14px;
+  line-height: 1;
+  margin-right: -8px;
+  opacity: 0.6;
+}
+
+.tab .fechar:hover {
+  background: rgba(255, 255, 255, 0.12);
+  opacity: 1;
+}
+
+.nova {
+  width: 26px;
+  height: 26px;
+  font-size: 17px;
+  color: rgba(232, 234, 237, 0.55);
+  margin: 0 4px 0 2px;
+}
+
+.nova:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(232, 234, 237, 0.9);
 }
 
 .tab:hover {

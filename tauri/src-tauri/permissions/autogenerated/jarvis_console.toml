@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-jarvis-console"
+description = "Enables the jarvis_console command without any pre-configured scope."
+commands.allow = ["jarvis_console"]
+
+[[permission]]
+identifier = "deny-jarvis-console"
+description = "Denies the jarvis_console command without any pre-configured scope."
+commands.deny = ["jarvis_console"]

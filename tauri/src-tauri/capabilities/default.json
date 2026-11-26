@@ -27,6 +27,11 @@
     "allow-janela-alternar-maximizada",
     "allow-aba-trocar",
     "allow-aba-ativa",
+    "allow-aba-fechar",
+    "allow-aba-tecla",
+    "allow-aba-recarregar",
+    "allow-aba-devtools",
+    "allow-zoom-ajustar",
     "allow-widget-alternar",
     "allow-app-estado-inicial",
     "allow-app-atualizacao-instalar"

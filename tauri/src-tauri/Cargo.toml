@@ -1,8 +1,8 @@
 [package]
-name = "desktop-app-tauri-spike"
+name = "haxys-flow"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Haxys Flow para Windows (Tauri)"
+authors = ["Haxys"]
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -11,7 +11,7 @@ edition = "2021"
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "desktop_app_tauri_spike_lib"
+name = "haxys_flow_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -21,14 +21,21 @@ tauri-build = { version = "2", features = [] }
 # "unstable" é o que libera WindowBuilder/WebviewBuilder/add_child — o próprio Tauri marca
 # a API de multiwebview como não estabilizada ainda (confirmado em crates/tauri/src/lib.rs
 # e window/mod.rs do repo oficial, não é suposição).
-tauri = { version = "2", features = ["unstable", "tray-icon", "image-png"] }
+tauri = { version = "2", features = ["unstable", "tray-icon", "image-png", "devtools"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Só o `sleep` do laço de checagem do atualizador (a cada 4h).
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "sync"] }
 tauri-plugin-single-instance = "2.4.3"
 tauri-plugin-autostart = "2.5.1"
 tauri-plugin-global-shortcut = "2.3.2"
 tauri-plugin-updater = "2.10.1"
 
+
+# Acesso direto ao WebView2 (webview2.rs): microfone sem diálogo para o Flow, recarregar sem
+# cache, limpar só o cache, página visível com a janela escondida. As versões precisam ser as
+# MESMAS que o wry usa (ver Cargo.lock), senão os tipos não conversam.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.38"
+windows = { version = "0.61", features = ["Win32_Foundation"] }

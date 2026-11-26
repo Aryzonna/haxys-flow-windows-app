@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-app-copiloto-atalhos"
+description = "Enables the app_copiloto_atalhos command without any pre-configured scope."
+commands.allow = ["app_copiloto_atalhos"]
+
+[[permission]]
+identifier = "deny-app-copiloto-atalhos"
+description = "Denies the app_copiloto_atalhos command without any pre-configured scope."
+commands.deny = ["app_copiloto_atalhos"]

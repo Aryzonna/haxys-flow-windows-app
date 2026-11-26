@@ -88,7 +88,7 @@ fn aoClicarNoMenu(app: &AppHandle<Wry>, evento: tauri::menu::MenuEvent) {
     match evento.id().as_ref() {
         ID_ABRIR => mostrar_janela(app),
         ID_WIDGET => widget::alternar(app),
-        ID_RECARREGAR => abas::recarregar_ativa(&app.state::<Abas>()),
+        ID_RECARREGAR => abas::recarregar_ativa(&app.state::<Abas>(), false),
         ID_INICIAR => {
             // O clique já inverteu o visual do item; o valor gravado é o oposto do que estava.
             let novo = !settings::ler_ajustes().start_with_windows;
@@ -102,7 +102,7 @@ fn aoClicarNoMenu(app: &AppHandle<Wry>, evento: tauri::menu::MenuEvent) {
         }
         ID_AJUSTES => {
             mostrar_janela(app);
-            abas::abrir_ajustes(&app.state::<Abas>());
+            abas::abrir_ajustes(app);
         }
         ID_SAIR => {
             crate::marcar_saindo(app);

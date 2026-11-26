@@ -14,7 +14,8 @@
          o arrasto sozinho. É o inverso do Electron, onde tudo herda `-webkit-app-region: drag`
          do pai e cada botão precisa marcar `no-drag` de volta. -->
     <div class="titlebar" data-tauri-drag-region>
-      <div id="tabs" class="tabs"></div>
+      <img id="logo" class="logo" alt="" data-tauri-drag-region />
+      <div id="tabs" class="tabs" role="tablist"></div>
       <div class="spacer" data-tauri-drag-region></div>
 
       <button id="atualizar" class="atualizar" title="Instalar a atualização e reiniciar">

@@ -24,9 +24,12 @@
   "remote": {
     "urls": ["https://flow2.haxys.com.br/*"]
   },
-  "webviews": ["haxys"],
+  "webviews": ["haxys", "haxys:*", "jarvis"],
   "permissions": [
     "allow-abrir-externo",
+    "allow-aba-abrir",
+    "allow-app-jarvis-escondido",
+    "allow-app-copiloto-atalhos",
     "allow-app-versao",
     "allow-app-abas",
     "allow-app-ajustes-ler",

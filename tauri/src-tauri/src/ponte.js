@@ -98,6 +98,8 @@
     return internals.invoke(comando, args || {});
   }
 
+  var ouvintesDoAtalho = [];
+
   var ponte = {
     minimize: function () { invoke('janela_minimizar').catch(function () {}); },
     close: function () { invoke('janela_fechar').catch(function () {}); },
@@ -127,8 +129,70 @@
       abrirPastaDeDados: function () { return invoke('app_manutencao_abrir_pasta'); },
       abrirLog: function () { return invoke('app_manutencao_abrir_log'); },
       limparLog: function () { return invoke('app_manutencao_limpar_log'); },
-      reiniciar: function () { return invoke('app_reiniciar'); }
+      reiniciar: function () { return invoke('app_reiniciar'); },
+      /** A escuta do Jarvis está viva na janela escondida? Com `true`, a aba não pega o microfone. */
+      jarvisEscondido: function () { return invoke('app_jarvis_escondido'); },
+
+      /**
+       * Os atalhos do copiloto de voz, registrados no sistema inteiro em nome desta página.
+       * A página manda as combinações porque é lá que elas são escolhidas; aqui é só o registrador.
+       */
+      registrarAtalhosGlobais: function (combinacoes) {
+        return invoke('app_copiloto_atalhos', { combinacoes: Array.isArray(combinacoes) ? combinacoes : [] });
+      },
+
+      /** O disparo de volta. Devolve a função que cancela a inscrição. */
+      aoDispararAtalhoGlobal: function (ouvinte) {
+        if (typeof ouvinte !== 'function') return function () {};
+        ouvintesDoAtalho.push(ouvinte);
+        return function () {
+          var i = ouvintesDoAtalho.indexOf(ouvinte);
+          if (i >= 0) ouvintesDoAtalho.splice(i, 1);
+        };
+      }
     };
+
+    // O Rust chama isto (por `eval`) quando a tecla global dispara nesta página.
+    Object.defineProperty(window, '__haxysAtalhoGlobal', {
+      value: function (combinacao) {
+        ouvintesDoAtalho.slice().forEach(function (o) {
+          try { o(String(combinacao)); } catch (e) { console.error(e); }
+        });
+      },
+      configurable: false, writable: false, enumerable: false
+    });
+
+    // RODINHA E CTRL+CLIQUE NUM LINK DO FLOW ABREM ABA ATRÁS, como num navegador. O WebView2 avisa
+    // "janela nova" sem dizer qual foi o clique, então a ponte pega esses dois antes do motor.
+    // Shift+clique vai para a frente. Link de outro site segue o caminho normal.
+    var linkDoFlow = function (e) {
+      var alvo = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+      if (!alvo) return null;
+      try {
+        var u = new URL(alvo.href, window.location.href);
+        return u.origin === ORIGEM_DO_FLOW ? u.toString() : null;
+      } catch (err) { return null; }
+    };
+    window.addEventListener('click', function (e) {
+      if (e.button !== 0 || !(e.ctrlKey || e.metaKey || e.shiftKey)) return;
+      var url = linkDoFlow(e);
+      if (!url) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      invoke('aba_abrir', { url: url, naFrente: e.shiftKey && !e.ctrlKey }).catch(function () {});
+    }, true);
+    window.addEventListener('auxclick', function (e) {
+      if (e.button !== 1) return;
+      var url = linkDoFlow(e);
+      if (!url) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      invoke('aba_abrir', { url: url, naFrente: false }).catch(function () {});
+    }, true);
+    // Sem isto o clique da rodinha liga a rolagem automática antes do `auxclick`.
+    window.addEventListener('mousedown', function (e) {
+      if (e.button === 1 && linkDoFlow(e)) e.preventDefault();
+    }, true);
   }
 
   window.haxys = ponte;
@@ -146,12 +210,42 @@
   // isto o único caminho para mudar o tamanho da página seria a tela de ajustes, e ninguém
   // procura uma tela de configuração para dar um zoom. O zoom nativo do WebView2 está
   // desligado de propósito: ele mudaria a página por fora do ajuste gravado.
+  //
+  // As teclas de aba (Ctrl+T, Ctrl+W, Ctrl+Tab) também moram aqui: no Electron eram atalhos do
+  // menu, que valem na janela toda; no Tauri a tecla só chega à webview com foco.
   window.addEventListener('keydown', function (e) {
-    if (!e.ctrlKey || e.altKey) {
+    if (e.key === 'F12' && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      invoke('aba_devtools').catch(function () {});
+      return;
+    }
+    if (!e.ctrlKey || e.altKey || e.metaKey) {
       if (e.key === 'F5') {
         e.preventDefault();
-        invoke('aba_recarregar').catch(function () {});
+        invoke('aba_recarregar', { semCache: e.shiftKey }).catch(function () {});
       }
+      return;
+    }
+
+    var tecla = (e.key || '').toLowerCase();
+    if (tecla === 'tab') {
+      e.preventDefault();
+      invoke('aba_tecla', { acao: e.shiftKey ? 'anterior' : 'proxima' }).catch(function () {});
+      return;
+    }
+    if (tecla === 't' && !e.shiftKey) {
+      e.preventDefault();
+      invoke('aba_tecla', { acao: 'nova' }).catch(function () {});
+      return;
+    }
+    if (tecla === 'w' && !e.shiftKey) {
+      e.preventDefault();
+      invoke('aba_tecla', { acao: 'fechar' }).catch(function () {});
+      return;
+    }
+    if (tecla === 'i' && e.shiftKey) {
+      e.preventDefault();
+      invoke('aba_devtools').catch(function () {});
       return;
     }
 
@@ -164,21 +258,23 @@
     } else if (e.key === '0') {
       e.preventDefault();
       invoke('zoom_ajustar', { passo: 0 }).catch(function () {});
-    } else if (e.key === 'r' || e.key === 'R') {
+    } else if (tecla === 'r') {
       e.preventDefault();
-      invoke('aba_recarregar').catch(function () {});
+      invoke('aba_recarregar', { semCache: e.shiftKey }).catch(function () {});
     }
   }, true);
 
   // ── 4. Aparência ───────────────────────────────────────────────────
+  // O mesmo CSS que o Electron põe em cada view (VIEW_CSS no main.js).
   window.addEventListener('DOMContentLoaded', function () {
     var style = document.createElement('style');
     style.textContent = [
-      '::-webkit-scrollbar { width: 8px; height: 8px; }',
-      '::-webkit-scrollbar-track { background: transparent; }',
-      '::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 4px; }',
-      '::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.25); }',
-      'html { scroll-behavior: smooth; }'
+      '::-webkit-scrollbar { width: 6px !important; height: 6px !important; }',
+      '::-webkit-scrollbar-track { background: transparent !important; }',
+      '::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15) !important; border-radius: 3px !important; }',
+      '::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.25) !important; }',
+      '* { scroll-behavior: smooth !important; }',
+      '[data-install-prompt], [aria-label*="install"], [aria-label*="download app"] { display: none !important; }'
     ].join('\n');
     document.head.appendChild(style);
   });

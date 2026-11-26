@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "jarvis-console",
+  "description": "A janela escondida do Jarvis manda os avisos e erros do console dela para o registro do app.",
+
+  "//": [
+    "Só a webview `jarvis`, e só na origem do Flow. Ninguém vê o console de uma janela",
+    "escondida: sem isto, o microfone que caiu ou a transcrição que falhou somem sem rastro."
+  ],
+
+  "local": false,
+  "remote": {
+    "urls": ["https://flow2.haxys.com.br/*"]
+  },
+  "webviews": ["jarvis"],
+  "permissions": ["allow-jarvis-console"]
+}

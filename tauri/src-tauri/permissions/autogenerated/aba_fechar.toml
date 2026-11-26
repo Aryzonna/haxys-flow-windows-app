@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-aba-fechar"
+description = "Enables the aba_fechar command without any pre-configured scope."
+commands.allow = ["aba_fechar"]
+
+[[permission]]
+identifier = "deny-aba-fechar"
+description = "Denies the aba_fechar command without any pre-configured scope."
+commands.deny = ["aba_fechar"]

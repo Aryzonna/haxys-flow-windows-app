@@ -89,7 +89,50 @@ pub fn janela_alternar_maximizada(app: AppHandle<Wry>) {
 
 #[tauri::command]
 pub fn aba_trocar(app: AppHandle<Wry>, nome: String) {
-    abas::trocar(&app.state::<Abas>(), &nome);
+    abas::trocar(&app, &nome);
+}
+
+/// O × de uma aba do Flow, na barra. A última aba do Flow não fecha (`pode_fechar`).
+#[tauri::command]
+pub fn aba_fechar(app: AppHandle<Wry>, id: String) {
+    abas::fechar_aba_do_flow(&app, &id);
+}
+
+/// Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab — e o "+" da barra.
+///
+/// Aberto para as abas de terceiro também (capabilities/abas-teclado.json): age só na aba
+/// ATIVA e não recebe endereço. O pior que um script hostil consegue é abrir a raiz do Flow
+/// numa aba nova ou trocar de aba — o mesmo que a pessoa faz com o teclado.
+#[tauri::command]
+pub fn aba_tecla(app: AppHandle<Wry>, acao: String) {
+    match acao.as_str() {
+        "nova" => {
+            abas::abrir_aba_do_flow(&app, None, None, true);
+        }
+        "fechar" => {
+            let ativa = app.state::<Abas>().ativa();
+            abas::fechar_aba_do_flow(&app, &ativa);
+        }
+        "proxima" => abas::ir_para_vizinha(&app, 1),
+        "anterior" => abas::ir_para_vizinha(&app, -1),
+        _ => {}
+    }
+}
+
+/// Link do Flow aberto ATRÁS (rodinha, Ctrl+clique) ou na frente (Shift+clique). A ponte pega
+/// esses cliques antes do motor porque o WebView2 não conta qual foi o clique. Só a origem do
+/// Flow chama, e o endereço precisa ser do Flow (conferido em `abrir_aba_do_flow`).
+#[tauri::command]
+pub fn aba_abrir(webview: tauri::Webview<Wry>, app: AppHandle<Wry>, url: String, na_frente: bool) {
+    let Ok(url) = url.parse::<tauri::Url>() else { return };
+    let depois_de = Some(webview.label().to_string()).filter(|l| crate::abas_do_flow::eh_aba_do_flow(l));
+    abas::abrir_aba_do_flow(&app, Some(url), depois_de, na_frente);
+}
+
+/// F12 / Ctrl+Shift+I.
+#[tauri::command]
+pub fn aba_devtools(app: AppHandle<Wry>) {
+    abas::devtools_da_ativa(&app.state::<Abas>());
 }
 
 #[tauri::command]
@@ -108,11 +151,11 @@ pub fn zoom_ajustar(app: AppHandle<Wry>, passo: f64) {
     abas::ajustar_zoom_da_ativa(&app.state::<Abas>(), passo);
 }
 
-/// Ctrl+R / F5. Recarrega a ABA, nunca a janela: a barra de título é uma webview irmã, e
-/// recarregar a janela a apagaria.
+/// Ctrl+R / F5 (e, com `semCache`, Ctrl+Shift+R / Shift+F5). Recarrega a ABA, nunca a janela:
+/// a barra de título é uma webview irmã, e recarregar a janela a apagaria.
 #[tauri::command]
-pub fn aba_recarregar(app: AppHandle<Wry>) {
-    abas::recarregar_ativa(&app.state::<Abas>());
+pub fn aba_recarregar(app: AppHandle<Wry>, sem_cache: Option<bool>) {
+    abas::recarregar_ativa(&app.state::<Abas>(), sem_cache.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -213,17 +256,54 @@ pub async fn app_atualizacao_instalar(app: AppHandle<Wry>) -> Ok0 {
 
 // ── Manutenção ───────────────────────────────────────────────────────
 
+/// Só o cache — a pessoa continua logada (é o `clearCache` do Electron). Uma webview basta: o
+/// perfil do WebView2 é compartilhado pelas abas.
 #[tauri::command]
-pub fn app_manutencao_limpar_cache(app: AppHandle<Wry>) -> Ok0 {
-    // Uma webview basta: o perfil de dados do WebView2 é compartilhado pelas abas, então
-    // limpar por uma limpa para todas.
-    match app.webviews().into_iter().next() {
-        Some((_, v)) => match v.clear_all_browsing_data() {
-            Ok(()) => Ok0::sim(),
-            Err(e) => Ok0::nao(e.to_string()),
-        },
-        None => Ok0::nao("Nenhuma aba aberta."),
+pub async fn app_manutencao_limpar_cache(app: AppHandle<Wry>) -> Ok0 {
+    let Some(v) = abas::qualquer_view(&app.state::<Abas>()) else {
+        return Ok0::nao("Nenhuma aba aberta.");
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    crate::webview2::limpar_cache(&v, move |r| {
+        let _ = tx.send(r);
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+        Ok(Ok(Ok(()))) => Ok0::sim(),
+        Ok(Ok(Err(e))) => Ok0::nao(e),
+        _ => Ok0::nao("O motor não respondeu a tempo."),
     }
+}
+
+// ── Jarvis e copiloto ────────────────────────────────────────────────
+
+/// A escuta do Jarvis está viva na janela escondida? Com `true`, a aba não pega o microfone.
+#[tauri::command]
+pub fn app_jarvis_escondido(app: AppHandle<Wry>) -> bool {
+    crate::jarvis::viva(&app)
+}
+
+#[derive(Serialize)]
+pub struct RespostaDeAtalhos {
+    registrados: std::collections::HashMap<String, bool>,
+}
+
+/// Os atalhos do copiloto, registrados no sistema inteiro em nome da PÁGINA que pediu (o rótulo
+/// da webview). É ela que recebe o disparo de volta, e é ela que solta tudo quando recarrega.
+#[tauri::command]
+pub fn app_copiloto_atalhos(
+    webview: tauri::Webview<Wry>,
+    app: AppHandle<Wry>,
+    combinacoes: Vec<String>,
+) -> RespostaDeAtalhos {
+    RespostaDeAtalhos {
+        registrados: atalhos::registrar_do_copiloto(&app, webview.label(), &combinacoes),
+    }
+}
+
+/// O que a escuta escondida escreve no console (só aviso e erro). Só a janela `jarvis` alcança.
+#[tauri::command]
+pub fn jarvis_console(nivel: String, mensagem: String) {
+    crate::jarvis::registrar_console(&nivel, &mensagem);
 }
 
 /// O PERFIL É UM SÓ para as abas — apagar os cookies desloga de TUDO, inclusive do próprio Flow
@@ -288,10 +368,14 @@ pub fn widget_alternar(app: AppHandle<Wry>) {
 pub fn app_estado_inicial(app: AppHandle<Wry>) -> serde_json::Value {
     // O que a barra de título precisa saber para se desenhar no primeiro quadro, numa chamada
     // só: duas idas separadas fariam a barra piscar com a aba errada marcada.
+    let abas = app.state::<Abas>();
     serde_json::json!({
         "abas": app_abas(),
         "visiveis": settings::ler_ajustes().visible_tabs,
-        "ativa": app.state::<Abas>().ativa(),
+        "ativa": abas.ativa(),
+        // A barra desenha ESTA lista: as abas do Flow na ordem delas, com o nome da tela em que
+        // cada uma está, e depois os serviços.
+        "barra": abas.barra(),
         "widgetAberto": store::last_widget_open(),
     })
 }

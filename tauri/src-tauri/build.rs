@@ -30,13 +30,21 @@ fn main() {
             "janela_alternar_maximizada",
             "aba_trocar",
             "aba_ativa",
+            "aba_fechar",
             "widget_alternar",
             "app_estado_inicial",
             // Teclado das abas — abertos também para as abas de terceiro (ver
             // capabilities/abas-teclado.json).
             "zoom_ajustar",
             "aba_recarregar",
+            "aba_tecla",
+            "aba_devtools",
             // A ponte do Flow (`window.haxys.app`) — só a origem do Flow alcança.
+            "aba_abrir",
+            "app_jarvis_escondido",
+            "app_copiloto_atalhos",
+            // Só a janela escondida do Jarvis (capabilities/jarvis-console.json).
+            "jarvis_console",
             "abrir_externo",
             "app_versao",
             "app_abas",
