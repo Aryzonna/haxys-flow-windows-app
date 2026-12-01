@@ -32,12 +32,11 @@ pub fn abrir_popup(app: &AppHandle<Wry>, url: Url, aba_de_origem: String) {
             // Terminou de autenticar quando sai do domínio de login. Aí a janela fecha e a
             // aba que pediu o login vai para a URL de chegada — é ela que carrega o token do
             // redirecionamento, então mandar a aba para "a mesma de antes" perderia a sessão.
-            let host = destino.host_str().unwrap_or("");
-            let ainda_no_login = matches!(
-                host,
-                "accounts.google.com" | "ssl.gstatic.com" | "apis.google.com" | "myaccount.google.com"
-            );
-            if ainda_no_login {
+            //
+            // Mais largo que o Electron de propósito: lá a aba recebe o passo intermediário por
+            // `loadURL`, que não passa pela guarda de navegação. Aqui `navigate` passa, e o passo
+            // regional (`accounts.google.com.br/accounts/SetSID`) caía no navegador do sistema.
+            if navegacao::eh_passo_de_login(destino) {
                 return true;
             }
 

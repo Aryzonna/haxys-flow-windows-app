@@ -38,15 +38,24 @@ pub fn versao_do_chromium() -> String {
 }
 
 /// Espelha `isAllowedURL` do main.js. Fora desta lista, o link abre no navegador do sistema.
+///
+/// DIFERENÇA QUE OBRIGA A LISTA A SER MAIS COMPLETA QUE A DO ELECTRON: lá o `will-navigate` não
+/// dispara em redirecionamento do servidor, então um site que redireciona para um domínio fora
+/// da lista carrega na aba mesmo assim. Aqui o aviso de navegação vem também no redirecionamento,
+/// e o domínio que faltar joga a aba para o navegador do sistema. Medido em 01/12/2026: o
+/// `labs.google/fx/.../flow` redireciona para `flow.google.com`, e a aba do Google Flow abria no
+/// Chrome logo no arranque.
 pub fn permitida(url: &Url) -> bool {
     let Some(host) = url.host_str() else { return false };
 
     host == "flow2.haxys.com.br"
         || host.ends_with(".haxys.com.br")
+        || eh_conta_google_regional(host)
         || matches!(
             host,
             "gemini.google.com"
                 | "labs.google"
+                | "flow.google.com"
                 | "accounts.google.com"
                 | "myaccount.google.com"
                 | "accounts.youtube.com"
@@ -66,6 +75,67 @@ pub fn permitida(url: &Url) -> bool {
 
 pub fn eh_login(url: &Url) -> bool {
     url.host_str() == Some("accounts.google.com")
+}
+
+/// `accounts.google.com.br`, `accounts.google.co.uk`, `accounts.google.de`… Depois da senha, a
+/// Google passa por essas cópias regionais (`/accounts/SetSID`) para gravar o cookie de sessão
+/// no domínio do país. O sufixo é conferido (um ou dois rótulos curtos) para que
+/// `accounts.google.qualquer-coisa.com` não passe.
+fn eh_conta_google_regional(host: &str) -> bool {
+    let Some(sufixo) = host.strip_prefix("accounts.google.") else { return false };
+    let rotulos: Vec<&str> = sufixo.split('.').collect();
+    rotulos.len() <= 2
+        && rotulos
+            .iter()
+            .all(|r| (2..=3).contains(&r.len()) && r.chars().all(|c| c.is_ascii_lowercase()))
+}
+
+/// Ainda é um passo do login (o popup continua aberto)? O popup só pode fechar no DESTINO final:
+/// fechar num passo intermediário — o `SetSID` regional, medido em 01/12/2026 — interrompe a
+/// gravação do cookie, e o site de destino manda para o login de novo.
+pub fn eh_passo_de_login(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    let caminho = url.path();
+    eh_conta_google_regional(host)
+        || matches!(
+            host,
+            "accounts.google.com"
+                | "accounts.youtube.com"
+                | "ssl.gstatic.com"
+                | "apis.google.com"
+                | "myaccount.google.com"
+        )
+        // Alguns serviços gravam o cookie no próprio domínio antes de liberar a página.
+        || caminho.starts_with("/accounts/SetSID")
+        || caminho.starts_with("/accounts/SetOSID")
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    fn u(s: &str) -> Url {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn conta_google_regional() {
+        assert!(eh_conta_google_regional("accounts.google.com.br"));
+        assert!(eh_conta_google_regional("accounts.google.co.uk"));
+        assert!(eh_conta_google_regional("accounts.google.de"));
+        assert!(!eh_conta_google_regional("accounts.google.evil.example.com"));
+        assert!(!eh_conta_google_regional("accounts.google.example.com"));
+        assert!(!eh_conta_google_regional("accounts.googlex.com"));
+    }
+
+    #[test]
+    fn popup_so_fecha_no_destino() {
+        assert!(eh_passo_de_login(&u("https://accounts.google.com.br/accounts/SetSID?x=1")));
+        assert!(eh_passo_de_login(&u("https://flow.google.com/accounts/SetOSID?authuser=1")));
+        assert!(eh_passo_de_login(&u("https://accounts.youtube.com/accounts/SetSID")));
+        assert!(!eh_passo_de_login(&u("https://flow.google.com/?pli=1")));
+        assert!(!eh_passo_de_login(&u("https://gemini.google.com/app")));
+    }
 }
 
 /// O script da ponte, com os placeholders resolvidos. Ver `ponte.js` para o porquê de cada

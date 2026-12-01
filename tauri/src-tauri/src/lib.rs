@@ -66,6 +66,11 @@ pub fn depois(app: &AppHandle<Wry>, f: impl FnOnce(&AppHandle<Wry>) + Send + 'st
 pub fn abrir_no_sistema(app: &AppHandle<Wry>, url: &str) {
     use tauri_plugin_opener::OpenerExt;
     if url.starts_with("http://") || url.starts_with("https://") {
+        // Registrado sempre: uma página mandada para fora sem aviso parece "o app abriu o
+        // Chrome sozinho", e sem esta linha não há como saber qual endereço foi. Só até o `?`: a
+        // consulta pode carregar token de sessão (o `SetSID` da Google carrega).
+        let sem_consulta = url.split(['?', '#']).next().unwrap_or(url);
+        log_info!("aberto no navegador do sistema: {sem_consulta}");
         let _ = app.opener().open_url(url, None::<&str>);
     }
 }
