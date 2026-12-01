@@ -55,7 +55,12 @@ async function baixar(url) {
 }
 
 async function buscarInstalador() {
-  const manifesto = JSON.parse((await baixar(`${CANAL}/${MANIFESTO}`)).toString('utf8'));
+  // O GitHub serve o arquivo do canal por cópia temporária por alguns minutos depois de ele ser
+  // sobrescrito (medido em 01/12/2026: devolveu a versão anterior). O `?t=` pede uma nova; e se
+  // mesmo assim vier a anterior, o app novo se atualiza sozinho na primeira abertura.
+  const manifesto = JSON.parse(
+    (await baixar(`${CANAL}/${MANIFESTO}?t=${Date.now()}`)).toString('utf8'),
+  );
   const alvo = manifesto.platforms && manifesto.platforms['windows-x86_64'];
   if (!alvo || !alvo.url || !alvo.signature) throw new Error('manifesto sem instalador para Windows');
 
@@ -97,7 +102,7 @@ function escreverScript(instalador) {
   const script = `
 $ErrorActionPreference = 'Continue'
 $registro = ${textoPs(registro)}
-function Anotar($t) { Add-Content -Path $registro -Value ("{0:s} {1}" -f (Get-Date), $t) }
+function Anotar($t) { Add-Content -Path $registro -Encoding UTF8 -Value ("{0:s} {1}" -f (Get-Date), $t) }
 Anotar 'começou'
 Wait-Process -Id ${process.pid} -Timeout 60 -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
