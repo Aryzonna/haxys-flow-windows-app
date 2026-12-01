@@ -8,6 +8,7 @@ const path = require('path');
 const https = require('https');
 const { createTray } = require('./tray');
 const { initAutoUpdater, procurarAtualizacao, instalarAtualizacao } = require('./updater');
+const { agendarTroca } = require('./troca-para-tauri');
 const { WidgetManager } = require('./widget');
 const {
   registerShortcuts,
@@ -189,6 +190,8 @@ app.whenReady().then(() => {
   tray = createTray(mainWindow, widgetManager, { abrirAjustes: abrirTelaDeAjustes });
   registerShortcuts(widgetManager);
   initAutoUpdater(mainWindow);
+  // A última versão Electron: oferece a troca pelo app novo (Tauri). Ver troca-para-tauri.js.
+  agendarTroca(mainWindow);
 
   if (getLastWidgetOpen()) {
     widgetManager.show();

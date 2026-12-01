@@ -56,9 +56,10 @@ function construir(edicao) {
   rmSync(destino, { recursive: true, force: true });
   mkdirSync(destino, { recursive: true });
 
-  // Três artefatos por edição: o instalador, o pacote de atualização (.zip) e a assinatura
-  // (.sig). Sem o .sig o app instalado RECUSA a atualização — o Tauri só instala o que a
-  // chave pública embutida validar.
+  // Dois artefatos por edição: o instalador e a assinatura dele (.sig). No Tauri 2 o próprio
+  // instalador é o pacote de atualização — o .nsis.zip era do Tauri 1 e só sai com
+  // `createUpdaterArtifacts: "v1Compatible"`. Sem o .sig o app instalado RECUSA a
+  // atualização — o Tauri só instala o que a chave pública embutida validar.
   const nsis = join(bundle, "nsis");
   if (!existsSync(nsis)) {
     throw new Error(`o build da edição ${edicao.nome} não gerou ${nsis}`);
@@ -69,7 +70,7 @@ function construir(edicao) {
     cpSync(join(nsis, arquivo), join(destino, arquivo));
   }
 
-  const exigidos = [/\.exe$/, /\.nsis\.zip$/, /\.nsis\.zip\.sig$/];
+  const exigidos = [/-setup\.exe$/, /-setup\.exe\.sig$/];
   const faltando = exigidos.filter((re) => !arquivos.some((a) => re.test(a)));
   if (faltando.length) {
     throw new Error(

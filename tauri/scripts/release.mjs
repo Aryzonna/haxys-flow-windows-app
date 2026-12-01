@@ -4,7 +4,7 @@
  *
  * ── O QUE MUDA EM RELAÇÃO AO ELECTRON ──
  * O electron-builder gera `latest.yml`/`interna.yml` sozinho e sabe subir para o GitHub. O
- * Tauri não gera manifesto nenhum: ele só produz o instalador, o .zip de atualização e a
+ * Tauri não gera manifesto nenhum: ele só produz o instalador (que é também o pacote de atualização) e a
  * assinatura. Quem escreve o JSON que o app vai consultar somos nós — é este arquivo.
  *
  * O formato é fixo (o plugin do updater espera exatamente isto):
@@ -57,13 +57,14 @@ function artefatos(edicao) {
   const pasta = join(saida, edicao);
   recusarSe(!existsSync(pasta), `não encontrei ${pasta}. Rode 'npm run dist' antes.`);
 
+  // No Tauri 2 o instalador É o pacote de atualização: o manifesto aponta para o .exe, e o .sig
+  // é a assinatura dele.
   const arquivos = readdirSync(pasta);
-  const zip = arquivos.find((a) => a.endsWith(".nsis.zip"));
-  const sig = arquivos.find((a) => a.endsWith(".nsis.zip.sig"));
-  const exe = arquivos.find((a) => a.endsWith(".exe"));
+  const exe = arquivos.find((a) => a.endsWith("-setup.exe"));
+  const sig = exe && arquivos.find((a) => a === `${exe}.sig`);
 
-  recusarSe(!zip || !sig || !exe, `edição ${edicao} está incompleta em ${pasta}.`);
-  return { pasta, zip, sig, exe };
+  recusarSe(!exe || !sig, `edição ${edicao} está incompleta em ${pasta}.`);
+  return { pasta, sig, exe };
 }
 
 /**
@@ -76,10 +77,9 @@ function artefatos(edicao) {
  * instalado acharia a versão nova e falharia ao baixá-la. Por isso o nome é montado aqui, e não
  * herdado do NSIS.
  */
-function nomeNaRelease(edicao, arquivo, versao) {
+function nomeNaRelease(edicao, versao) {
   const prefixo = edicao === "publica" ? "haxys-flow-tauri" : "haxys-flow-tauri-interna";
-  const extensao = arquivo.endsWith(".nsis.zip") ? ".nsis.zip" : ".exe";
-  return `${prefixo}_${versao}_x64-setup${extensao}`;
+  return `${prefixo}_${versao}_x64-setup.exe`;
 }
 
 function main() {
@@ -118,8 +118,7 @@ function main() {
   const manifestos = [];
   for (const p of pacotes) {
     const assinatura = readFileSync(join(p.pasta, p.sig), "utf8").trim();
-    const zipNaRelease = nomeNaRelease(p.edicao, p.zip, versao);
-    const exeNaRelease = nomeNaRelease(p.edicao, p.exe, versao);
+    const exeNaRelease = nomeNaRelease(p.edicao, versao);
 
     const manifesto = {
       version: versao,
@@ -128,17 +127,16 @@ function main() {
       platforms: {
         [ALVO]: {
           signature: assinatura,
-          url: `https://github.com/${REPO}/releases/download/${tag}/${encodeURIComponent(zipNaRelease)}`,
+          url: `https://github.com/${REPO}/releases/download/${tag}/${exeNaRelease}`,
         },
       },
     };
 
     copyFileSync(join(p.pasta, p.exe), join(preparo, exeNaRelease));
-    copyFileSync(join(p.pasta, p.zip), join(preparo, zipNaRelease));
     const caminho = join(preparo, CANAIS[p.edicao]);
     writeFileSync(caminho, JSON.stringify(manifesto, null, 2));
 
-    instaladores.push(join(preparo, exeNaRelease), join(preparo, zipNaRelease));
+    instaladores.push(join(preparo, exeNaRelease));
     manifestos.push(caminho);
   }
 
