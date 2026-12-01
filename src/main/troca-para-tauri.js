@@ -11,11 +11,9 @@
  *      como administrador, então ele só roda se a assinatura for nossa.
  *   4. Copia os ajustes (o formato é o mesmo: o Tauri portou as chaves) e desliga o início com o
  *      Windows deste app — o novo religa o dele a partir dos ajustes copiados.
- *   5. Sobe UM script com UMA autorização do Windows que: espera este app fechar, instala o novo,
- *      abre o novo (sem privilégio de administrador) e só então desinstala este.
- *
- * Se a instalação falhar, o script reabre ESTE app e não desinstala nada: a pessoa nunca fica
- * sem app. O que aconteceu fica em `%TEMP%\haxys-troca-para-tauri.log`.
+ *   5. Sobe UM script com UMA autorização do Windows que: espera este app fechar, desinstala
+ *      este, instala o novo e abre o novo (sem privilégio de administrador). A ordem e o plano B
+ *      estão em `escreverScript`. O que aconteceu fica em `%TEMP%\haxys-troca-para-tauri.log`.
  *
  * Os logins NÃO passam: o Electron e o WebView2 guardam cookies em formatos diferentes, e a
  * pessoa entra de novo uma vez. O aviso diz isso antes.
@@ -37,7 +35,7 @@ const IDENTIFICADOR_TAURI = 'com.haxys.tauri';
 const ARQUIVO_DE_AJUSTES = 'haxysflow-settings.json';
 
 /** Onde o instalador do Tauri (NSIS, perMachine) põe o app, e o nome do executável. */
-const PASTA_TAURI = path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files', 'Haxys Flow (Tauri)');
+const PASTA_TAURI = path.join(process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files', 'Haxys Flow');
 const EXE_TAURI = 'haxys-flow.exe';
 
 const ESPERA_INICIAL_MS = 15 * 1000;
@@ -99,6 +97,14 @@ function escreverScript(instalador) {
   const exeNovo = path.join(PASTA_TAURI, EXE_TAURI);
   const registro = path.join(os.tmpdir(), 'haxys-troca-para-tauri.log');
 
+  // ── A ORDEM IMPORTA: DESINSTALAR ANTES DE INSTALAR ──
+  // Os dois se chamam "Haxys Flow", então o novo vai para a MESMA pasta do antigo
+  // (`Program Files\Haxys Flow`), e o desinstalador do antigo apaga a pasta inteira. Instalar
+  // primeiro faria a desinstalação levar o app novo junto.
+  //
+  // O preço é uma janela em que nenhum dos dois está instalado. Por isso, se a instalação falhar
+  // duas vezes, o instalador (já conferido) abre NA TELA, para a pessoa concluir — ela nunca fica
+  // sem caminho de volta.
   const script = `
 $ErrorActionPreference = 'Continue'
 $registro = ${textoPs(registro)}
@@ -107,26 +113,34 @@ Anotar 'começou'
 Wait-Process -Id ${process.pid} -Timeout 60 -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 
-$p = Start-Process -FilePath ${textoPs(instalador)} -ArgumentList '/S' -Wait -PassThru
-Anotar ("instalador saiu com " + $p.ExitCode)
+$antigo = ${textoPs(esteApp)}
+if (Test-Path ${textoPs(desinstalador)}) {
+  Start-Process -FilePath ${textoPs(desinstalador)} -ArgumentList '/S /allusers' -Wait
+  # O desinstalador do electron-builder se copia para outra pasta e segue de lá; o -Wait volta
+  # antes do fim. Esperar o executável antigo sumir é o sinal confiável.
+  for ($i = 0; $i -lt 90 -and (Test-Path $antigo); $i++) { Start-Sleep -Seconds 2 }
+  if (Test-Path $antigo) { Anotar 'o antigo continua no disco depois de 3 min; seguindo' }
+  else { Anotar 'antigo desinstalado' }
+} else {
+  Anotar 'desinstalador do antigo não encontrado'
+}
 
-if (-not (Test-Path ${textoPs(exeNovo)})) {
-  Anotar 'app novo não encontrado depois de instalar; reabrindo o antigo'
-  Start-Process explorer.exe -ArgumentList ('"' + ${textoPs(esteApp)} + '"')
+$exeNovo = ${textoPs(exeNovo)}
+for ($tentativa = 1; $tentativa -le 2 -and -not (Test-Path $exeNovo); $tentativa++) {
+  $p = Start-Process -FilePath ${textoPs(instalador)} -ArgumentList '/S' -Wait -PassThru
+  Anotar ("instalação, tentativa " + $tentativa + ": saiu com " + $p.ExitCode)
+}
+
+if (-not (Test-Path $exeNovo)) {
+  Anotar 'o app novo não apareceu depois de duas tentativas; abrindo o instalador na tela'
+  Start-Process -FilePath ${textoPs(instalador)}
   exit 1
 }
 
 # explorer.exe abre o app como o usuário da sessão, SEM administrador — um WebView2 elevado não
 # aceita arrastar arquivos e grava dados com dono errado.
-Start-Process explorer.exe -ArgumentList ('"' + ${textoPs(exeNovo)} + '"')
+Start-Process explorer.exe -ArgumentList ('"' + $exeNovo + '"')
 Anotar 'app novo aberto'
-
-if (Test-Path ${textoPs(desinstalador)}) {
-  Start-Process -FilePath ${textoPs(desinstalador)} -ArgumentList '/S /allusers'
-  Anotar 'desinstalação do antigo iniciada'
-} else {
-  Anotar 'desinstalador do antigo não encontrado'
-}
 Remove-Item -Path ${textoPs(instalador)} -ErrorAction SilentlyContinue
 `;
   const caminho = path.join(os.tmpdir(), 'haxys-troca-para-tauri.ps1');

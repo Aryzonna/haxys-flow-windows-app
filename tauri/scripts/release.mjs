@@ -70,11 +70,11 @@ function artefatos(edicao) {
 
 /**
  * O nome do arquivo dentro da release precisa ser único entre as edições — as duas geram
- * `Haxys Flow (Tauri)_x.y.z_x64-setup.exe`, e subir as duas com o mesmo nome faria a segunda
+ * `Haxys Flow_x.y.z_x64-setup.exe`, e subir as duas com o mesmo nome faria a segunda
  * substituir a primeira na release.
  *
  * E sem espaço nem parêntese: o GitHub troca esses caracteres no nome do arquivo que sobe
- * ("Haxys Flow (Tauri)" vira outra coisa), e a URL que o manifesto anuncia daria 404 — o app
+ * ("Haxys Flow" vira "Haxys.Flow"), e a URL que o manifesto anuncia daria 404 — o app
  * instalado acharia a versão nova e falharia ao baixá-la. Por isso o nome é montado aqui, e não
  * herdado do NSIS.
  */

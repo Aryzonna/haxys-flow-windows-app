@@ -103,7 +103,7 @@ function main() {
   const versao = JSON.parse(
     readFileSync(join(raiz, "src-tauri", "tauri.conf.json"), "utf8"),
   ).version;
-  console.log(`Haxys Flow (Tauri) ${versao} — construindo as duas edições`);
+  console.log(`Haxys Flow (app Tauri) ${versao} — construindo as duas edições`);
 
   const resultados = EDICOES.map(construir);
 
