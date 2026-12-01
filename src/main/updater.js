@@ -107,4 +107,19 @@ function instalarAtualizacao() {
   }
 }
 
-module.exports = { initAutoUpdater, procurarAtualizacao, instalarAtualizacao };
+/**
+ * A troca pelo app novo fecha este app e desinstala ele. Se houver uma atualização baixada, o
+ * `autoInstallOnAppQuit` a instalaria NESSE fechamento — e o instalador dela disputaria a pasta
+ * com o desinstalador. Medido em 01/12/2026: com a 1.2.0 instalada à mão, o atualizador baixou a
+ * 1.1.21 (a publicada) como se fosse nova.
+ */
+function desligarInstalacaoAoSair() {
+  if (autoUpdater) autoUpdater.autoInstallOnAppQuit = false;
+}
+
+module.exports = {
+  initAutoUpdater,
+  procurarAtualizacao,
+  instalarAtualizacao,
+  desligarInstalacaoAoSair,
+};

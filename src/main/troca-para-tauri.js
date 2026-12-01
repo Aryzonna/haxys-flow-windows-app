@@ -26,6 +26,7 @@ const os = require('os');
 const path = require('path');
 const { EH_INTERNA } = require('./edicao');
 const { assinaturaValida } = require('./assinatura-minisign');
+const { desligarInstalacaoAoSair } = require('./updater');
 
 const CANAL = 'https://github.com/Aryzonna/haxys-flow-windows-app/releases/download/tauri-canal';
 const MANIFESTO = EH_INTERNA ? 'interna-tauri.json' : 'latest-tauri.json';
@@ -206,6 +207,7 @@ async function trocar(janela) {
     // O app novo religa o início com o Windows dele a partir dos ajustes copiados.
     app.setLoginItemSettings({ openAtLogin: false });
 
+    desligarInstalacaoAoSair();
     log('fechando para a troca');
     app.isQuitting = true;
     app.quit();

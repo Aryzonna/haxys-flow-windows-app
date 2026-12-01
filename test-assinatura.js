@@ -26,3 +26,15 @@ const comComentarioTrocado = Buffer.from(linhas.join('\n'), 'utf8').toString('ba
 assert.strictEqual(assinaturaValida(arquivo, comComentarioTrocado), false, 'comentário trocado reprova');
 
 console.log('assinatura: 5 de 5 ok');
+
+// O BLAKE2b escrito à mão tem que bater com o do Node em todos os tamanhos de borda
+// (vazio, um byte, um bloco menos um, um bloco exato, um bloco mais um, vários blocos).
+const crypto = require('crypto');
+const { blake2b512 } = require('./src/main/blake2b');
+const tamanhos = [0, 1, 3, 127, 128, 129, 255, 256, 257, 1000, 4096, 1024 * 1024 + 7];
+for (const n of tamanhos) {
+  const dados = crypto.randomBytes(n);
+  const esperado = crypto.createHash('blake2b512').update(dados).digest('hex');
+  assert.strictEqual(blake2b512(dados).toString('hex'), esperado, `blake2b com ${n} bytes`);
+}
+console.log(`blake2b: ${tamanhos.length} tamanhos ok`);

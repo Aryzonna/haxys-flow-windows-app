@@ -7,6 +7,8 @@
  */
 
 const crypto = require('crypto');
+// Não `crypto.createHash('blake2b512')`: o Electron não tem (ver blake2b.js).
+const { blake2b512 } = require('./blake2b');
 
 /** A mesma de `tauri/src-tauri/tauri.conf.json` (plugins.updater.pubkey). Trocar lá = trocar aqui. */
 const CHAVE_PUBLICA =
@@ -42,7 +44,7 @@ function assinaturaValida(conteudo, assinaturaBase64) {
   // "ED" = o arquivo foi resumido com BLAKE2b-512 antes de assinar; "Ed" = assinado inteiro.
   const mensagem =
     algoritmo === 'ED'
-      ? crypto.createHash('blake2b512').update(conteudo).digest()
+      ? blake2b512(conteudo)
       : algoritmo === 'Ed'
         ? conteudo
         : null;
