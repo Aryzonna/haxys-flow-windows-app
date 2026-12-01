@@ -43,7 +43,8 @@ const CANAIS = {
 };
 
 function sh(cmd, opcoes = {}) {
-  return execSync(cmd, { cwd: raiz, encoding: "utf8", ...opcoes }).trim();
+  // Com `stdio: "inherit"` a saída vai para a tela e o execSync devolve null.
+  return (execSync(cmd, { cwd: raiz, encoding: "utf8", ...opcoes }) ?? "").trim();
 }
 
 function recusarSe(condicao, mensagem) {
