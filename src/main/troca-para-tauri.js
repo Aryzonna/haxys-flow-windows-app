@@ -117,7 +117,7 @@ Start-Process explorer.exe -ArgumentList ('"' + ${textoPs(exeNovo)} + '"')
 Anotar 'app novo aberto'
 
 if (Test-Path ${textoPs(desinstalador)}) {
-  Start-Process -FilePath ${textoPs(desinstalador)} -ArgumentList '/S'
+  Start-Process -FilePath ${textoPs(desinstalador)} -ArgumentList '/S /allusers'
   Anotar 'desinstalação do antigo iniciada'
 } else {
   Anotar 'desinstalador do antigo não encontrado'
