@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import logo from "./assets/logo.png";
 
 /**
  * A BARRA DE TÍTULO — a webview `chrome`, que substitui a title bar que o app Electron
@@ -89,22 +88,17 @@ async function carregar() {
 }
 
 function ligarControles() {
-  const icone = $("logo") as HTMLImageElement | null;
-  if (icone) icone.src = logo;
-
   $("min")?.addEventListener("click", () => void invoke("janela_minimizar"));
   $("max")?.addEventListener("click", () => void invoke("janela_alternar_maximizada"));
   // Fecha PELA REGRA do ajuste (bandeja ou sair), igual ao X do sistema.
   $("close")?.addEventListener("click", () => void invoke("janela_fechar"));
 
-  // O reload acontece na ABA, não aqui: recarregar esta webview apagaria a barra.
-  $("recarregar")?.addEventListener("click", () => void invoke("aba_recarregar", { semCache: false }));
-
   $("atualizar")?.addEventListener("click", () => {
     void invoke("app_atualizacao_instalar");
   });
 
-  // Com o foco na barra, as mesmas teclas das abas.
+  // Com o foco na barra, as mesmas teclas das abas. O reload acontece na ABA, não aqui:
+  // recarregar esta webview apagaria a barra.
   window.addEventListener("keydown", (e) => {
     const tecla = e.key.toLowerCase();
     if (e.key === "F5" || (e.ctrlKey && tecla === "r")) {

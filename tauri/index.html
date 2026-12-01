@@ -14,7 +14,6 @@
          o arrasto sozinho. É o inverso do Electron, onde tudo herda `-webkit-app-region: drag`
          do pai e cada botão precisa marcar `no-drag` de volta. -->
     <div class="titlebar" data-tauri-drag-region>
-      <img id="logo" class="logo" alt="" data-tauri-drag-region />
       <div id="tabs" class="tabs" role="tablist"></div>
       <div class="spacer" data-tauri-drag-region></div>
 
@@ -22,10 +21,8 @@
         Atualizar o App
       </button>
 
-      <button id="recarregar" class="ctl icone" title="Recarregar a aba (Ctrl+R)">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-      </button>
-
+      <!-- Sem logo e sem botão de recarregar, por pedido do dono (01/12/2026): a barra começa
+           direto nas abas. Recarregar continua no teclado (F5, Ctrl+R; com Shift, sem cache). -->
       <div class="controls">
         <button id="min" class="ctl" title="Minimizar" aria-label="Minimizar">
           <svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor" stroke-width="1"/></svg>

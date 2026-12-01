@@ -16,14 +16,6 @@ body {
   box-sizing: border-box;
 }
 
-.logo {
-  width: 20px;
-  height: 20px;
-  object-fit: contain;
-  flex-shrink: 0;
-  margin-right: 6px;
-}
-
 /* As abas encolhem quando são muitas, em vez de empurrar os botões da direita para fora. */
 .tabs {
   display: flex;
@@ -164,15 +156,6 @@ body {
   cursor: pointer;
   transition: background 0.15s ease;
   align-self: stretch;
-}
-
-.ctl.icone {
-  width: 30px;
-  height: 28px;
-  align-self: center;
-  border-radius: 6px;
-  margin-right: 6px;
-  color: rgba(255, 255, 255, 0.7);
 }
 
 .ctl:hover {
