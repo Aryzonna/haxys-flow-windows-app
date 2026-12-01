@@ -70,9 +70,16 @@ function artefatos(edicao) {
  * O nome do arquivo dentro da release precisa ser único entre as edições — as duas geram
  * `Haxys Flow (Tauri)_x.y.z_x64-setup.exe`, e subir as duas com o mesmo nome faria a segunda
  * substituir a primeira na release.
+ *
+ * E sem espaço nem parêntese: o GitHub troca esses caracteres no nome do arquivo que sobe
+ * ("Haxys Flow (Tauri)" vira outra coisa), e a URL que o manifesto anuncia daria 404 — o app
+ * instalado acharia a versão nova e falharia ao baixá-la. Por isso o nome é montado aqui, e não
+ * herdado do NSIS.
  */
-function nomeNaRelease(edicao, arquivo) {
-  return edicao === "publica" ? arquivo : arquivo.replace(/^/, "interna-");
+function nomeNaRelease(edicao, arquivo, versao) {
+  const prefixo = edicao === "publica" ? "haxys-flow-tauri" : "haxys-flow-tauri-interna";
+  const extensao = arquivo.endsWith(".nsis.zip") ? ".nsis.zip" : ".exe";
+  return `${prefixo}_${versao}_x64-setup${extensao}`;
 }
 
 function main() {
@@ -111,8 +118,8 @@ function main() {
   const manifestos = [];
   for (const p of pacotes) {
     const assinatura = readFileSync(join(p.pasta, p.sig), "utf8").trim();
-    const zipNaRelease = nomeNaRelease(p.edicao, p.zip);
-    const exeNaRelease = nomeNaRelease(p.edicao, p.exe);
+    const zipNaRelease = nomeNaRelease(p.edicao, p.zip, versao);
+    const exeNaRelease = nomeNaRelease(p.edicao, p.exe, versao);
 
     const manifesto = {
       version: versao,
@@ -142,9 +149,13 @@ function main() {
   // atualizar, em silêncio. Por isso a versão sai como PRÉ-RELEASE, e os manifestos moram numa
   // release fixa (`tauri-canal`, também pré-release) que é sobrescrita a cada publicação.
   console.log(`Publicando ${tag} (pré-release) com ${instaladores.length} arquivos…`);
+  // As notas vão por arquivo: passadas na linha de comando, as quebras de linha chegariam ao
+  // GitHub como "\n" literal.
+  const arquivoDasNotas = join(preparo, "notas.md");
+  writeFileSync(arquivoDasNotas, notas.trim());
   sh(
     `gh release create ${tag} --repo ${REPO} --prerelease --title "Haxys Flow (Tauri) ${versao}" ` +
-      `--notes ${JSON.stringify(notas)} ${instaladores.map((a) => JSON.stringify(a)).join(" ")}`,
+      `--notes-file ${JSON.stringify(arquivoDasNotas)} ${instaladores.map((a) => JSON.stringify(a)).join(" ")}`,
     { stdio: "inherit" },
   );
 

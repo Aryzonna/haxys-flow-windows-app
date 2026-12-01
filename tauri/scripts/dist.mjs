@@ -12,6 +12,7 @@
 
 import { execSync } from "node:child_process";
 import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -19,6 +20,18 @@ const raiz = join(dirname(fileURLToPath(import.meta.url)), "..");
 const bundle = join(raiz, "src-tauri", "target", "release", "bundle");
 const saida = join(raiz, "dist-instaladores");
 
+/**
+ * A EDIÇÃO INTERNA é `tauri.interna.conf.json` sobreposto ao `tauri.conf.json`, e só o CANAL de
+ * atualização muda nela. `identifier` e `productName` ficam iguais de propósito: é o mesmo
+ * aplicativo, e instalar uma por cima da outra tem que ser atualização, não segunda instalação.
+ *
+ * As abas a mais (Hub e Core) NÃO vêm do arquivo — vêm de `HAXYS_EDICAO=interna` na compilação,
+ * lido com `option_env!` (edicao.rs): o catálogo precisa estar decidido antes da primeira janela.
+ *
+ * O arquivo não aceita chave de comentário (`"//"`): o Tauri valida pelo esquema e recusa
+ * propriedade desconhecida — por isso a explicação mora aqui. Medido em 01/12/2026: com o
+ * comentário, a edição interna não compilava.
+ */
 const EDICOES = [
   { nome: "publica", env: {}, config: [] },
   {
@@ -30,6 +43,9 @@ const EDICOES = [
 
 function construir(edicao) {
   console.log(`\n=== edição ${edicao.nome} ===`);
+  // A pasta do NSIS acumula instaladores de builds anteriores (o nome leva a versão). Sem
+  // limpar, a cópia abaixo levaria o da versão velha junto, e o release poderia subir o errado.
+  rmSync(join(bundle, "nsis"), { recursive: true, force: true });
   execSync(["npx", "tauri", "build", ...edicao.config].join(" "), {
     cwd: raiz,
     stdio: "inherit",
@@ -67,10 +83,17 @@ function construir(edicao) {
 }
 
 function main() {
-  if (!process.env.TAURI_SIGNING_PRIVATE_KEY && !process.env.TAURI_SIGNING_PRIVATE_KEY_PATH) {
+  // O Tauri 2 lê a chave de TAURI_SIGNING_PRIVATE_KEY (caminho ou conteúdo). Sem a variável,
+  // usamos o lugar combinado. A chave atual não tem senha, mas a variável da senha precisa
+  // existir (vazia), senão o assinador para pedindo a senha.
+  const chavePadrao = join(homedir(), ".haxys", "tauri-updater.key");
+  if (!process.env.TAURI_SIGNING_PRIVATE_KEY && existsSync(chavePadrao)) {
+    process.env.TAURI_SIGNING_PRIVATE_KEY = chavePadrao;
+  }
+  process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ??= "";
+  if (!process.env.TAURI_SIGNING_PRIVATE_KEY) {
     console.error(
-      "Falta a chave de assinatura.\n" +
-        "  set TAURI_SIGNING_PRIVATE_KEY_PATH=%USERPROFILE%\\.haxys\\tauri-updater.key\n" +
+      `Falta a chave de assinatura em ${chavePadrao}.\n` +
         "Sem ela o build sai sem .sig e NENHUM app instalado consegue atualizar.",
     );
     process.exit(1);

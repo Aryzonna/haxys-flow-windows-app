@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Instaladores gerados por scripts/dist.mjs
+dist-instaladores
