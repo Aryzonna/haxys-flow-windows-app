@@ -220,6 +220,7 @@ fn criar_view(
     let mut construtor = WebviewBuilder::new(id, WebviewUrl::External(url))
         .user_agent(&navegacao::user_agent_desktop())
         .initialization_script(navegacao::script_da_ponte())
+        .initialization_script(navegacao::script_fora_do_ar())
         // Os atalhos nativos de zoom do WebView2 mudariam a página sem passar pelo nosso
         // ajuste — e o valor voltaria sozinho na próxima carga, parecendo que não salvou.
         .zoom_hotkeys_enabled(false)
