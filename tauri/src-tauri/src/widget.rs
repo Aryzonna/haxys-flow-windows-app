@@ -102,7 +102,9 @@ fn criar(app: &AppHandle<Wry>) {
         .resizable(true)
         .user_agent(&navegacao::user_agent_desktop())
         .initialization_script(navegacao::script_da_ponte())
-        .initialization_script(estilo);
+        .initialization_script(estilo)
+        // Ver o comentário em `abas.rs`: sem isto, arrastar arquivo para o Gemini não funciona.
+        .disable_drag_drop_handler();
 
     if let (Some(x), Some(y)) = (b.x, b.y) {
         construtor = construtor.position(x, y);

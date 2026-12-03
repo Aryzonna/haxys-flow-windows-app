@@ -221,6 +221,11 @@ fn criar_view(
         .user_agent(&navegacao::user_agent_desktop())
         .initialization_script(navegacao::script_da_ponte())
         .initialization_script(navegacao::script_fora_do_ar())
+        // O Tauri intercepta, por padrão, o arquivo arrastado para dentro da janela (para
+        // entregá-lo ao Rust como evento), e a PÁGINA nunca recebe o `drop` — as áreas de anexo
+        // do Flow (inbox, tarefas…) não acendiam, e no navegador funcionavam. Medido em
+        // 03/12/2026. O app não usa esse evento: o arquivo vai direto para a página.
+        .disable_drag_drop_handler()
         // Os atalhos nativos de zoom do WebView2 mudariam a página sem passar pelo nosso
         // ajuste — e o valor voltaria sozinho na próxima carga, parecendo que não salvou.
         .zoom_hotkeys_enabled(false)
