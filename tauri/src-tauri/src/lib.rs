@@ -65,7 +65,9 @@ pub fn depois(app: &AppHandle<Wry>, f: impl FnOnce(&AppHandle<Wry>) + Send + 'st
 
 pub fn abrir_no_sistema(app: &AppHandle<Wry>, url: &str) {
     use tauri_plugin_opener::OpenerExt;
-    if url.starts_with("http://") || url.starts_with("https://") {
+    // `mailto:` e `tel:` também: o Flow tem botão de ligar e link de e-mail, e quem os abre é o
+    // programa do sistema (o Electron fazia o mesmo com `shell.openExternal`).
+    if ["http://", "https://", "mailto:", "tel:"].iter().any(|p| url.starts_with(p)) {
         // Registrado sempre: uma página mandada para fora sem aviso parece "o app abriu o
         // Chrome sozinho", e sem esta linha não há como saber qual endereço foi. Só até o `?`: a
         // consulta pode carregar token de sessão (o `SetSID` da Google carrega).
@@ -165,7 +167,12 @@ pub fn run() {
                 let _ = janela.set_focus();
             }
         }))
-        .plugin(tauri_plugin_opener::init())
+        // SEM O SCRIPT DE LINKS DO OPENER. Por padrão ele injeta em TODA webview um ouvinte que
+        // cancela o clique em `<a target="_blank">` (e em Ctrl/Shift+clique) e pede ao plugin
+        // para abrir o link — só que as abas são sites remotos, sem permissão para o plugin, e o
+        // pedido morria calado: link de fora no inbox não fazia NADA (medido em 03/12/2026).
+        // Desligado, o clique vira pedido de janela nova e segue `pedir_janela_nova` (abas.rs).
+        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             // O argumento é o que faz o app saber, no arranque, que quem o abriu foi o Windows

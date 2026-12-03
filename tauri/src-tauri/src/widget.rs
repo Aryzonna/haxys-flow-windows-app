@@ -104,7 +104,17 @@ fn criar(app: &AppHandle<Wry>) {
         .initialization_script(navegacao::script_da_ponte())
         .initialization_script(estilo)
         // Ver o comentário em `abas.rs`: sem isto, arrastar arquivo para o Gemini não funciona.
-        .disable_drag_drop_handler();
+        .disable_drag_drop_handler()
+        // Sem isto o WebView2 engole o link de "nova aba" (fonte citada numa resposta do
+        // Gemini, por exemplo) e nada acontece. Vai para o navegador do sistema.
+        .on_new_window({
+            let app = app.clone();
+            move |url, _| {
+                let url = url.to_string();
+                crate::depois(&app, move |app| crate::abrir_no_sistema(app, &url));
+                tauri::webview::NewWindowResponse::Deny
+            }
+        });
 
     if let (Some(x), Some(y)) = (b.x, b.y) {
         construtor = construtor.position(x, y);
