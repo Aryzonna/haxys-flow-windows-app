@@ -245,6 +245,13 @@ fn criar_view(
             false
         })
         .on_new_window(move |url, _| {
+            // Documento que a própria página gerou (`blob:`, o "abrir em nova aba" do painel do
+            // Copiloto): só existe dentro deste perfil, então nem o navegador do sistema nem uma
+            // aba nossa o alcançam. Fica na janela que o próprio WebView2 abre. Antes era
+            // negado e o botão não fazia nada.
+            if url.scheme() == "blob" {
+                return NewWindowResponse::Allow;
+            }
             let id = id_janela_nova.clone();
             crate::depois(&app_janela_nova, move |app| pedir_janela_nova(app, &id, url));
             NewWindowResponse::Deny
@@ -301,9 +308,9 @@ fn criar_view(
             if id != abas.ativa() {
                 let _ = view.hide();
             }
-            if flow {
-                webview2::liberar_permissoes_do_flow(&view);
-            }
+            // Em toda aba: quem decide é a ORIGEM de cada pedido (só os sites do Haxys passam),
+            // e assim o Hub e o Core ganham o mesmo que o Flow.
+            webview2::liberar_permissoes_do_haxys(&view);
             aplicar_zoom(abas, id);
             Some(view)
         }

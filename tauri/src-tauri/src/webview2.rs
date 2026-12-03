@@ -20,15 +20,38 @@ use webview2_com::{
 use windows::core::{Interface, BOOL, HSTRING, PWSTR};
 
 use crate::log_warn;
-use crate::navegacao::ORIGEM_DO_FLOW;
 
-fn origem_de(uri: &str) -> Option<String> {
-    uri.parse::<tauri::Url>().ok().map(|u| u.origin().ascii_serialization())
+/// Os sites do Haxys (Flow, Hub, Core) por HTTPS — os únicos que ganham permissão sem perguntar.
+fn eh_site_do_haxys(uri: &str) -> bool {
+    uri.parse::<tauri::Url>()
+        .ok()
+        .filter(|u| u.scheme() == "https")
+        .and_then(|u| u.host_str().map(|h| h == "haxys.com.br" || h.ends_with(".haxys.com.br")))
+        .unwrap_or(false)
 }
 
-/// Microfone, notificações e leitura da área de transferência liberados SEM PERGUNTAR — só para
-/// a origem do Flow. As outras origens (Gemini, Google Flow) seguem com o diálogo padrão.
-pub fn liberar_permissoes_do_flow<R: Runtime>(webview: &Webview<R>) {
+#[cfg(test)]
+mod testes {
+    use super::eh_site_do_haxys;
+
+    #[test]
+    fn so_os_sites_do_haxys() {
+        assert!(eh_site_do_haxys("https://flow2.haxys.com.br/inbox"));
+        assert!(eh_site_do_haxys("https://hub.haxys.com.br/"));
+        assert!(eh_site_do_haxys("https://core.haxys.com.br/x?y=1"));
+        assert!(!eh_site_do_haxys("http://flow2.haxys.com.br/"));
+        assert!(!eh_site_do_haxys("https://gemini.google.com/app"));
+        assert!(!eh_site_do_haxys("https://haxys.com.br.evil.com/"));
+        assert!(!eh_site_do_haxys("https://evilhaxys.com.br/"));
+    }
+}
+
+/// TODA permissão do navegador liberada SEM PERGUNTAR — só para os sites do Haxys. É o que o
+/// Electron fazia (ele concede tudo por padrão). Medido em 03/12/2026: com a lista curta de antes
+/// (microfone, notificação, leitura da área de transferência, e só no Flow), localização e câmera
+/// ficavam presas numa pergunta, e no Hub e no Core nem o microfone passava. Gemini e Google Flow
+/// seguem com o diálogo padrão do WebView2.
+pub fn liberar_permissoes_do_haxys<R: Runtime>(webview: &Webview<R>) {
     let r = webview.with_webview(|pw| unsafe {
         let Ok(core) = pw.controller().CoreWebView2() else { return };
         let mut token = 0i64;
@@ -37,15 +60,7 @@ pub fn liberar_permissoes_do_flow<R: Runtime>(webview: &Webview<R>) {
             let mut uri = PWSTR::null();
             args.Uri(&mut uri)?;
             let uri = webview2_com::take_pwstr(uri);
-            if origem_de(&uri).as_deref() != Some(ORIGEM_DO_FLOW) {
-                return Ok(());
-            }
-            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
-            args.PermissionKind(&mut kind)?;
-            if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
-                || kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
-                || kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
-            {
+            if eh_site_do_haxys(&uri) {
                 args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
             }
             Ok(())

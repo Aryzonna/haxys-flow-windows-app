@@ -124,7 +124,7 @@ fn abrir(app: &AppHandle<Wry>) {
     };
 
     let webview = janela.as_ref().clone();
-    webview2::liberar_permissoes_do_flow(&webview);
+    webview2::liberar_permissoes_do_haxys(&webview);
     webview2::manter_visivel(&webview);
 
     let app_vigia = app.clone();

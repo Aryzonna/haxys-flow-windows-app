@@ -1,6 +1,6 @@
 [package]
 name = "haxys-flow"
-version = "0.2.4"
+version = "0.2.5"
 description = "Haxys Flow para Windows (Tauri)"
 authors = ["Haxys"]
 edition = "2021"
