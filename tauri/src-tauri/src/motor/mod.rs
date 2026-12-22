@@ -3,6 +3,7 @@
 //! Mantém o estado compartilhado exposto à tela do Flow (`EstadoDoMotorNoApp`) e a árvore
 //! isolada de pastas sob `<app_local_data_dir>/motor`.
 
+pub mod claude;
 pub mod cofre;
 pub mod pastas;
 pub mod protocolo;
@@ -43,6 +44,7 @@ struct MotorInterno {
     app: AppHandle<Wry>,
     pastas: Pastas,
     estado: RwLock<EstadoDoMotorNoApp>,
+    claude_download: claude::CoordenadorDeDownload,
 }
 
 /// Handle clonável do motor compartilhado entre o túnel, os comandos da ponte e os processos.
@@ -81,6 +83,7 @@ impl Motor {
                 app,
                 pastas,
                 estado: RwLock::new(estado),
+                claude_download: claude::CoordenadorDeDownload::default(),
             }),
         })
     }
@@ -103,6 +106,26 @@ impl Motor {
 
     pub async fn limpar_erro(&self) {
         self.interno.estado.write().await.erro = None;
+    }
+
+    pub async fn definir_claude(&self, claude: EstadoDoClaude) {
+        self.interno.estado.write().await.claude = claude;
+    }
+
+    pub(crate) fn claude_coordenador(&self) -> &claude::CoordenadorDeDownload {
+        &self.interno.claude_download
+    }
+
+    pub(crate) async fn atualizar_claude_e_erro(
+        &self,
+        claude: EstadoDoClaude,
+        erro: Option<Option<String>>,
+    ) {
+        let mut estado = self.interno.estado.write().await;
+        estado.claude = claude;
+        if let Some(novo_erro) = erro {
+            estado.erro = novo_erro;
+        }
     }
 }
 
