@@ -16,6 +16,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, Wry};
 
 use crate::abas::{self, Abas};
+use crate::motor::{EstadoDoMotorNoApp, Motor};
 use crate::settings::{self, Ajustes};
 use crate::{atalhos, atualizador, edicao, log, store, widget};
 
@@ -378,4 +379,47 @@ pub fn app_estado_inicial(app: AppHandle<Wry>) -> serde_json::Value {
         "barra": abas.barra(),
         "widgetAberto": store::last_widget_open(),
     })
+}
+
+// ── Motor do Claude no computador ────────────────────────────────────
+
+#[tauri::command]
+pub async fn motor_estado(app: AppHandle<Wry>) -> EstadoDoMotorNoApp {
+    if let Some(motor) = app.try_state::<Motor>() {
+        return motor.estado().await;
+    }
+    EstadoDoMotorNoApp {
+        pareado: false,
+        computador_id: None,
+        conectado: false,
+        nome_do_computador: std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Windows".to_string()),
+        versao_do_app: app.package_info().version.to_string(),
+        claude: Default::default(),
+        processos: 0,
+        erro: Some("Motor não inicializado.".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn motor_parear(
+    app: AppHandle<Wry>,
+    token: String,
+    computador_id: String,
+    url: String,
+) -> Result<(), String> {
+    let motor = app
+        .try_state::<Motor>()
+        .ok_or_else(|| "Motor não inicializado.".to_string())?;
+    motor.parear(token, computador_id, url).await
+}
+
+#[tauri::command]
+pub async fn motor_desparear(app: AppHandle<Wry>) -> Result<(), String> {
+    let motor = app
+        .try_state::<Motor>()
+        .ok_or_else(|| "Motor não inicializado.".to_string())?;
+    motor.desparear().await
 }

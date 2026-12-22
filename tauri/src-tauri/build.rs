@@ -58,6 +58,9 @@ fn main() {
             "app_manutencao_abrir_log",
             "app_manutencao_limpar_log",
             "app_reiniciar",
+            "motor_estado",
+            "motor_parear",
+            "motor_desparear",
         ])),
     )
     .expect("falhou ao rodar o tauri-build");

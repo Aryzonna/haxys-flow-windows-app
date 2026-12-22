@@ -9,12 +9,13 @@ pub mod pastas;
 pub mod politica;
 pub mod processos;
 pub mod protocolo;
+pub mod tunel;
 
 use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{AppHandle, Wry};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, Mutex as AsyncMutex, RwLock};
 
 use pastas::Pastas;
 
@@ -42,11 +43,18 @@ pub struct EstadoDoMotorNoApp {
     pub erro: Option<String>,
 }
 
+struct ControleDoLaco {
+    parar: watch::Sender<bool>,
+    tarefa: tauri::async_runtime::JoinHandle<()>,
+}
+
 struct MotorInterno {
     app: AppHandle<Wry>,
     pastas: Pastas,
     estado: RwLock<EstadoDoMotorNoApp>,
     claude_download: claude::CoordenadorDeDownload,
+    laco: AsyncMutex<Option<ControleDoLaco>>,
+    operacao_pareamento: AsyncMutex<()>,
 }
 
 /// Handle clonável do motor compartilhado entre o túnel, os comandos da ponte e os processos.
@@ -86,6 +94,8 @@ impl Motor {
                 pastas,
                 estado: RwLock::new(estado),
                 claude_download: claude::CoordenadorDeDownload::default(),
+                laco: AsyncMutex::new(None),
+                operacao_pareamento: AsyncMutex::new(()),
             }),
         })
     }
@@ -116,6 +126,167 @@ impl Motor {
 
     pub async fn definir_processos(&self, processos: u32) {
         self.interno.estado.write().await.processos = processos;
+    }
+
+    pub async fn definir_conectado(&self, conectado: bool) {
+        self.interno.estado.write().await.conectado = conectado;
+    }
+
+    pub(crate) async fn atualizar_conexao(
+        &self,
+        conectado: bool,
+        erro: Option<Option<String>>,
+    ) {
+        let mut estado = self.interno.estado.write().await;
+        estado.conectado = conectado;
+        if let Some(novo_erro) = erro {
+            estado.erro = novo_erro;
+        }
+    }
+
+    /// Inicia o laço do túnel se houver pareamento e token salvos.
+    pub async fn iniciar_se_pareado(&self) {
+        let _guarda = self.interno.operacao_pareamento.lock().await;
+        let pareamento = cofre::ler_pareamento(&self.interno.pastas.base);
+        let tem_token = cofre::ler_token().is_some();
+
+        if let (Some(p), true) = (pareamento, tem_token) {
+            {
+                let mut estado = self.interno.estado.write().await;
+                estado.pareado = true;
+                estado.computador_id = Some(p.computador_id.clone());
+                estado.erro = None;
+            }
+            crate::log_info!(
+                "motor: pareamento encontrado (computador {}); iniciando túnel",
+                p.computador_id
+            );
+            self.iniciar_laco_interno().await;
+        } else {
+            let mut estado = self.interno.estado.write().await;
+            estado.pareado = false;
+            estado.computador_id = None;
+            estado.conectado = false;
+            crate::log_info!("motor: não pareado; túnel inativo");
+        }
+    }
+
+    /// Salva token no cofre e dados em `pareamento.json`, e (re)inicia o laço do túnel.
+    pub async fn parear(
+        &self,
+        token: String,
+        computador_id: String,
+        url: String,
+    ) -> Result<(), String> {
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return Err("Token de pareamento vazio.".into());
+        }
+        let computador_id = computador_id.trim().to_string();
+        if computador_id.is_empty() {
+            return Err("computadorId vazio.".into());
+        }
+        let url = url.trim().to_string();
+        let _ = tunel::url_do_tunel(&url)?;
+
+        let _guarda = self.interno.operacao_pareamento.lock().await;
+        self.parar_laco_interno().await;
+
+        cofre::guardar_token(&token)?;
+        let pareamento = cofre::Pareamento {
+            computador_id: computador_id.clone(),
+            url,
+        };
+        cofre::gravar_pareamento(&self.interno.pastas.base, &pareamento)?;
+
+        {
+            let mut estado = self.interno.estado.write().await;
+            estado.pareado = true;
+            estado.computador_id = Some(computador_id.clone());
+            estado.conectado = false;
+            estado.processos = 0;
+            estado.erro = None;
+        }
+
+        crate::log_info!("motor: computador {computador_id} pareado; iniciando túnel");
+        self.iniciar_laco_interno().await;
+        Ok(())
+    }
+
+    /// Para o laço, encerra os processos, remove token/pareamento e apaga sessões, trabalho e plugins.
+    pub async fn desparear(&self) -> Result<(), String> {
+        let _guarda = self.interno.operacao_pareamento.lock().await;
+        self.parar_laco_interno().await;
+
+        let resultado = self.limpar_dados_e_pastas().await;
+        {
+            let mut estado = self.interno.estado.write().await;
+            estado.pareado = false;
+            estado.computador_id = None;
+            estado.conectado = false;
+            estado.claude = EstadoDoClaude::default();
+            estado.processos = 0;
+            estado.erro = None;
+        }
+        resultado?;
+        crate::log_info!("motor: computador despareado");
+        Ok(())
+    }
+
+    pub(crate) async fn desparear_por_recusa_401(&self, mensagem: &str) {
+        if let Err(e) = self.limpar_dados_e_pastas().await {
+            crate::log_warn!("motor: falha ao limpar dados após recusa 401: {e}");
+        }
+        let mut estado = self.interno.estado.write().await;
+        estado.pareado = false;
+        estado.computador_id = None;
+        estado.conectado = false;
+        estado.claude = EstadoDoClaude::default();
+        estado.processos = 0;
+        estado.erro = Some(mensagem.to_string());
+    }
+
+    async fn iniciar_laco_interno(&self) {
+        self.parar_laco_interno().await;
+        let (parar, parar_rx) = watch::channel(false);
+        let motor_clone = self.clone();
+        let tarefa = tauri::async_runtime::spawn(async move {
+            tunel::executar_laco(motor_clone, parar_rx).await;
+        });
+        *self.interno.laco.lock().await = Some(ControleDoLaco { parar, tarefa });
+    }
+
+    async fn parar_laco_interno(&self) {
+        let controle = { self.interno.laco.lock().await.take() };
+        if let Some(controle) = controle {
+            let _ = controle.parar.send(true);
+            if let Err(e) = controle.tarefa.await {
+                crate::log_warn!("motor: falha ao aguardar encerramento do túnel: {e}");
+            }
+        }
+    }
+
+    async fn limpar_dados_e_pastas(&self) -> Result<(), String> {
+        cofre::apagar_token()?;
+        cofre::apagar_pareamento(&self.interno.pastas.base)?;
+
+        for pasta in [
+            &self.interno.pastas.sessoes,
+            &self.interno.pastas.trabalho,
+            &self.interno.pastas.plugins,
+        ] {
+            match tokio::fs::remove_dir_all(pasta).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "falha ao apagar pasta '{}': {e}",
+                        pasta.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn claude_coordenador(&self) -> &claude::CoordenadorDeDownload {

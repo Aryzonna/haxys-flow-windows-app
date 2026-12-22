@@ -218,6 +218,9 @@ pub fn run() {
             ponte::app_reiniciar,
             ponte::widget_alternar,
             ponte::app_estado_inicial,
+            ponte::motor_estado,
+            ponte::motor_parear,
+            ponte::motor_desparear,
         ])
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
@@ -260,6 +263,20 @@ pub fn run() {
             aplicar_modo_de_arranque(&janela, &ajustes.start_mode);
 
             jarvis::iniciar(app.handle());
+
+            match motor::Motor::iniciar(app.handle().clone()) {
+                Ok(motor) => {
+                    app.manage(motor.clone());
+                    log_info!("motor: inicializado");
+                    tauri::async_runtime::spawn(async move {
+                        motor.iniciar_se_pareado().await;
+                    });
+                }
+                Err(e) => {
+                    log_warn!("motor: falha ao inicializar: {e}");
+                }
+            }
+
             Ok(())
         })
         .run(tauri::generate_context!())

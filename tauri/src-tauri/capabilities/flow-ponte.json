@@ -44,6 +44,9 @@
     "allow-app-reiniciar",
     "allow-janela-minimizar",
     "allow-janela-fechar",
-    "allow-aba-trocar"
+    "allow-aba-trocar",
+    "allow-motor-estado",
+    "allow-motor-parear",
+    "allow-motor-desparear"
   ]
 }

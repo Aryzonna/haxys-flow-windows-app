@@ -149,7 +149,18 @@
           var i = ouvintesDoAtalho.indexOf(ouvinte);
           if (i >= 0) ouvintesDoAtalho.splice(i, 1);
         };
-      }
+      },
+
+      motorEstado: function () { return invoke('motor_estado'); },
+      motorParear: function (a) {
+        var dados = a || {};
+        return invoke('motor_parear', {
+          token: dados.token,
+          computadorId: dados.computadorId,
+          url: dados.url
+        });
+      },
+      motorDesparear: function () { return invoke('motor_desparear'); }
     };
 
     // O Rust chama isto (por `eval`) quando a tecla global dispara nesta página.
