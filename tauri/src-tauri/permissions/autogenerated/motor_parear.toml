@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-motor-parear"
+description = "Enables the motor_parear command without any pre-configured scope."
+commands.allow = ["motor_parear"]
+
+[[permission]]
+identifier = "deny-motor-parear"
+description = "Denies the motor_parear command without any pre-configured scope."
+commands.deny = ["motor_parear"]

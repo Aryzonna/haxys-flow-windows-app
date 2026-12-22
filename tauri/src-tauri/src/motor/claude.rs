@@ -241,7 +241,11 @@ pub fn ler_manifesto_win32(json: &str) -> Result<PlataformaDoManifesto, String> 
 }
 
 /// Garante que a versão pedida do Claude está baixada, conferida e pronta para uso.
-pub async fn garantir_versao(motor: &Motor, versao: &str) {
+pub fn garantir_versao<'a>(
+    motor: &'a Motor,
+    versao: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
     let versao_limpa = versao.trim();
     if let Err(motivo) = pasta_da_versao(motor.pastas(), versao_limpa) {
         crate::log_warn!("motor/claude: {motivo}");
@@ -324,7 +328,7 @@ pub async fn garantir_versao(motor: &Motor, versao: &str) {
                                 if c.eh_versao_alvo(&versao_clone)
                                     && !pronto(motor_clone.pastas(), &versao_clone)
                                 {
-                                    Box::pin(garantir_versao(&motor_clone, &versao_clone)).await;
+                                    garantir_versao(&motor_clone, &versao_clone).await;
                                 }
                             });
                         }
@@ -347,6 +351,7 @@ pub async fn garantir_versao(motor: &Motor, versao: &str) {
             )
             .await;
     }
+    })
 }
 
 async fn baixar_e_verificar(motor: &Motor, versao: &str) -> Result<(), String> {

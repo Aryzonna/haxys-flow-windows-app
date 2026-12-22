@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-motor-desparear"
+description = "Enables the motor_desparear command without any pre-configured scope."
+commands.allow = ["motor_desparear"]
+
+[[permission]]
+identifier = "deny-motor-desparear"
+description = "Denies the motor_desparear command without any pre-configured scope."
+commands.deny = ["motor_desparear"]
