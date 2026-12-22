@@ -6,6 +6,8 @@
 pub mod claude;
 pub mod cofre;
 pub mod pastas;
+pub mod politica;
+pub mod processos;
 pub mod protocolo;
 
 use std::sync::Arc;
@@ -110,6 +112,10 @@ impl Motor {
 
     pub async fn definir_claude(&self, claude: EstadoDoClaude) {
         self.interno.estado.write().await.claude = claude;
+    }
+
+    pub async fn definir_processos(&self, processos: u32) {
+        self.interno.estado.write().await.processos = processos;
     }
 
     pub(crate) fn claude_coordenador(&self) -> &claude::CoordenadorDeDownload {
