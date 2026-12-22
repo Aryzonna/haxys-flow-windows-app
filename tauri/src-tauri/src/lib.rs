@@ -17,6 +17,7 @@ mod edicao;
 mod jarvis;
 mod log;
 mod login;
+mod motor;
 mod navegacao;
 mod ponte;
 mod settings;

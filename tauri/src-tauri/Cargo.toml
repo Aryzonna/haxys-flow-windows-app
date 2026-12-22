@@ -25,8 +25,20 @@ tauri = { version = "2", features = ["unstable", "tray-icon", "image-png", "devt
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Só o `sleep` do laço de checagem do atualizador (a cada 4h).
-tokio = { version = "1", features = ["time", "sync"] }
+# Runtime assíncrono do atualizador e do motor do Claude (túnel, processos, E/S de arquivos e canais).
+tokio = { version = "1", features = ["time", "sync", "process", "io-util", "fs", "macros", "rt-multi-thread"] }
+# Cliente WebSocket de saída do túnel do motor com TLS rustls e raízes do sistema.
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+# Adaptadores Stream/Sink para ler e escrever quadros no túnel WebSocket e streams HTTP.
+futures-util = "0.3"
+# Decodificação dos pedaços de arquivos de sessão e plugins recebidos em base64 pelo túnel.
+base64 = "0.22"
+# Conferência do sha256 do binário do Claude baixado contra o manifesto oficial.
+sha2 = "0.10"
+# Download em streaming do manifesto e do binário do Claude usando o provedor rustls/ring já no grafo.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "charset", "http2", "system-proxy", "json", "stream"] }
+# Guarda segura do token de pareamento do motor no Gerenciador de Credenciais do Windows.
+keyring = { version = "3", features = ["windows-native"] }
 tauri-plugin-single-instance = "2.4.3"
 tauri-plugin-autostart = "2.5.1"
 tauri-plugin-global-shortcut = "2.3.2"
@@ -38,4 +50,5 @@ tauri-plugin-updater = "2.10.1"
 # MESMAS que o wry usa (ver Cargo.lock), senão os tipos não conversam.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation"] }
+# Win32_Foundation para o WebView2; JobObjects/Threading/Security para conter e encerrar processos do Claude.
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
