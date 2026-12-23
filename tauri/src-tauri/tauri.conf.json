@@ -33,7 +33,8 @@
       "nsis": {
         "installMode": "perMachine",
         "displayLanguageSelector": false,
-        "languages": ["PortugueseBR"]
+        "languages": ["PortugueseBR"],
+        "installerHooks": "recursos/instalador/hooks.nsh"
       }
     },
     "createUpdaterArtifacts": true
