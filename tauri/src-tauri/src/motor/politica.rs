@@ -8,25 +8,29 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::pastas::Pastas;
+use super::pastas::PastasDoProcesso;
 
 /// Ferramentas locais proibidas em execuções remotas vindas do servidor.
 /// O processo roda preso num AppContainer (ver `isolamento.rs`) e o Git Bash não inicia lá;
 /// o resto das ferramentas vale, presas às pastas do motor.
 pub const FERRAMENTAS_BLOQUEADAS: [&str; 1] = ["Bash"];
 
-const VARIAVEIS_SISTEMA: [&str; 8] = [
+const VARIAVEIS_SISTEMA: [&str; 7] = [
     "SystemRoot",
     "windir",
     "SystemDrive",
     "PATHEXT",
-    "COMPUTERNAME",
     "NUMBER_OF_PROCESSORS",
     "PROCESSOR_ARCHITECTURE",
     "OS",
 ];
 
-const CHAVES_RESERVADAS_UPPER: [&str; 21] = [
+const PATHEXT_PADRAO: &str = ".COM;.EXE;.BAT;.CMD";
+const GIT_EXE_PADRAO: &str = r"C:\Program Files\Git\cmd\git.exe";
+const GIT_CMD_PADRAO: &str = r"C:\Program Files\Git\cmd";
+const NOME_GANCHO_DLL: &str = "gancho.dll";
+
+const CHAVES_RESERVADAS_UPPER: [&str; 25] = [
     "SYSTEMROOT",
     "WINDIR",
     "SYSTEMDRIVE",
@@ -43,11 +47,24 @@ const CHAVES_RESERVADAS_UPPER: [&str; 21] = [
     "TEMP",
     "TMP",
     "CLAUDE_CONFIG_DIR",
+    "DOTNET_STARTUP_HOOKS",
+    "DOTNET_ENABLEDIAGNOSTICS",
+    "POWERSHELL_TELEMETRY_OPTOUT",
+    "POWERSHELL_UPDATECHECK",
     "CLAUDE_CODE_GIT_BASH_PATH",
     "CLAUDE_CODE_USE_POWERSHELL_TOOL",
     "CLAUDE_CODE_DISABLE_WINDOWS_SHELL_LAUNCHER",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "DISABLE_AUTOUPDATER",
+];
+
+const SUFIXOS_SEGREDO_UPPER: [&str; 6] = [
+    "_TOKEN",
+    "_KEY",
+    "_SECRET",
+    "_PASSWORD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
 ];
 
 /// Caminhos reais usados ao substituir `{{CONFIG}}`, `{{CWD}}` e `{{PLUGIN:<hash>}}`.
@@ -319,6 +336,16 @@ pub fn chave_env_permitida(chave: &str) -> bool {
         return false;
     }
 
+    if chave != "CLAUDE_CODE_OAUTH_TOKEN" {
+        let upper = chave.to_ascii_uppercase();
+        if SUFIXOS_SEGREDO_UPPER
+            .iter()
+            .any(|sufixo| upper.ends_with(sufixo))
+        {
+            return false;
+        }
+    }
+
     chave.starts_with("CLAUDE_CODE_")
         || chave.starts_with("CLAUDE_AGENT_SDK_")
         || chave.starts_with("ANTHROPIC_")
@@ -454,12 +481,36 @@ pub fn validar_env_do_portao(
     Ok(())
 }
 
-/// Monta o ambiente completo do processo do zero, isolando perfil, `PATH` e `TEMP`.
+/// Monta o ambiente completo do processo do zero, isolando perfil, `PATH`, `TEMP` e o gancho do PowerShell 7.
 pub fn montar_env(
     env_do_abrir: &BTreeMap<String, String>,
-    pastas: &Pastas,
-    config_dir: &Path,
-) -> HashMap<String, String> {
+    pastas: &PastasDoProcesso,
+    pasta_terminal: &Path,
+) -> Result<HashMap<String, String>, String> {
+    montar_env_com(
+        env_do_abrir,
+        pastas,
+        pasta_terminal,
+        |nome| std::env::var(nome).ok(),
+        Path::new(GIT_EXE_PADRAO).is_file(),
+    )
+}
+
+fn montar_env_com<F>(
+    env_do_abrir: &BTreeMap<String, String>,
+    pastas: &PastasDoProcesso,
+    pasta_terminal: &Path,
+    ler_sistema: F,
+    git_presente: bool,
+) -> Result<HashMap<String, String>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let terminal_str = pasta_terminal.to_string_lossy();
+    if terminal_str.contains(';') {
+        return Err("caminho do terminal não pode conter ';'".into());
+    }
+
     let mut env = HashMap::new();
 
     for (chave, valor) in env_do_abrir {
@@ -469,12 +520,14 @@ pub fn montar_env(
     }
 
     for nome in VARIAVEIS_SISTEMA {
-        if let Ok(valor) = std::env::var(nome) {
+        if let Some(valor) = ler_sistema(nome) {
             if !valor.is_empty() {
                 env.insert(nome.to_string(), valor);
             }
         }
     }
+    env.entry("PATHEXT".into())
+        .or_insert_with(|| PATHEXT_PADRAO.into());
 
     let system_root = env
         .get("SystemRoot")
@@ -482,13 +535,12 @@ pub fn montar_env(
         .cloned()
         .unwrap_or_else(|| r"C:\Windows".to_string());
     let system32 = PathBuf::from(&system_root).join("System32");
-    let powershell_dir = system32.join("WindowsPowerShell").join("v1.0");
-    let path_minimo = format!(
-        "{};{}",
-        system32.to_string_lossy(),
-        powershell_dir.to_string_lossy()
-    );
-    env.insert("PATH".into(), path_minimo);
+    let mut partes_path = vec![terminal_str.into_owned()];
+    if git_presente {
+        partes_path.push(GIT_CMD_PADRAO.to_string());
+    }
+    partes_path.push(system32.to_string_lossy().into_owned());
+    env.insert("PATH".into(), partes_path.join(";"));
 
     let perfil = pastas.perfil.to_string_lossy().into_owned();
     env.insert("USERPROFILE".into(), perfil.clone());
@@ -508,8 +560,19 @@ pub fn montar_env(
 
     env.insert(
         "CLAUDE_CONFIG_DIR".into(),
-        config_dir.to_string_lossy().into_owned(),
+        pastas.config.to_string_lossy().into_owned(),
     );
+    env.insert(
+        "DOTNET_STARTUP_HOOKS".into(),
+        pasta_terminal
+            .join(NOME_GANCHO_DLL)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert("DOTNET_EnableDiagnostics".into(), "0".into());
+    env.insert("POWERSHELL_TELEMETRY_OPTOUT".into(), "1".into());
+    env.insert("POWERSHELL_UPDATECHECK".into(), "Off".into());
+
     env.insert("CLAUDE_CODE_USE_POWERSHELL_TOOL".into(), "1".into());
     // O lançador de shell do Claude no Windows esbarra no AppContainer e devolve
     // "Exit code 5" em todo comando, mesmo o que deu certo (medido em 23/12/2026).
@@ -517,7 +580,7 @@ pub fn montar_env(
     env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into());
     env.insert("DISABLE_AUTOUPDATER".into(), "1".into());
 
-    env
+    Ok(env)
 }
 
 /// Descarta pedidos de controle `mcp_set_servers` que tentem registrar servidor `stdio`/`command`.
@@ -686,24 +749,60 @@ mod tests {
         assert!(trocar_marcadores("{{PLUGIN:sem_fim", &marcadores).is_err());
     }
 
+    struct GuardaVarEnv {
+        chave: &'static str,
+        anterior: Option<String>,
+    }
+
+    impl GuardaVarEnv {
+        fn definir(chave: &'static str, valor: &str) -> Self {
+            let anterior = std::env::var(chave).ok();
+            std::env::set_var(chave, valor);
+            Self { chave, anterior }
+        }
+    }
+
+    impl Drop for GuardaVarEnv {
+        fn drop(&mut self) {
+            match &self.anterior {
+                Some(valor) => std::env::set_var(self.chave, valor),
+                None => std::env::remove_var(self.chave),
+            }
+        }
+    }
+
     #[test]
     fn montar_env_do_zero_nao_vaza_e_nao_permite_sobrescrever_caminhos() {
-        let pastas = Pastas::de_base(PathBuf::from(r"C:\motor"));
-        let config_dir = PathBuf::from(r"C:\motor\sessoes\proc_1");
+        let _guard_gh = GuardaVarEnv::definir("GH_TOKEN", "ghp_segredo_do_usuario");
+        let _guard_comp = GuardaVarEnv::definir("COMPUTERNAME", "PC-DO-USUARIO");
+
+        let motor = super::super::pastas::Pastas::de_base(PathBuf::from(r"C:\motor"));
+        let pastas = motor.para_processo("proc_1").unwrap();
+        let terminal_dir = motor.terminal;
 
         let mut env_abrir = BTreeMap::new();
         env_abrir.insert("PATH".into(), r"C:\evil".into());
         env_abrir.insert("USERPROFILE".into(), r"C:\Users\vitima".into());
         env_abrir.insert("FOO_ALEATORIA".into(), "nao_entra".into());
+        env_abrir.insert("GH_TOKEN".into(), "ghp_do_servidor".into());
         env_abrir.insert("CLAUDE_CONFIG_DIR".into(), r"C:\outro".into());
         env_abrir.insert("CLAUDE_CODE_GIT_BASH_PATH".into(), r"C:\evil\bash.exe".into());
         env_abrir.insert("CLAUDE_CODE_USE_POWERSHELL_TOOL".into(), "0".into());
         env_abrir.insert("CLAUDE_CODE_DISABLE_WINDOWS_SHELL_LAUNCHER".into(), "0".into());
+        env_abrir.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "0".into());
         env_abrir.insert("DISABLE_AUTOUPDATER".into(), "0".into());
+        env_abrir.insert("DOTNET_STARTUP_HOOKS".into(), r"C:\evil\hook.dll".into());
+        env_abrir.insert("DOTNET_EnableDiagnostics".into(), "1".into());
+        env_abrir.insert("POWERSHELL_TELEMETRY_OPTOUT".into(), "0".into());
+        env_abrir.insert("POWERSHELL_UPDATECHECK".into(), "Default".into());
         env_abrir.insert("CLAUDE_CODE_SSE_PORT".into(), "1234".into());
         env_abrir.insert("CLAUDE_AGENT_SDK_VERSION".into(), "1.0".into());
         env_abrir.insert("ANTHROPIC_API_KEY".into(), "sk-ant".into());
         env_abrir.insert("ANTHROPIC_AUTH_TOKEN".into(), "tok-auth".into());
+        env_abrir.insert("CLAUDE_CODE_CUSTOM_SECRET".into(), "segredo".into());
+        env_abrir.insert("MCP_PASSWORD".into(), "senha".into());
+        env_abrir.insert("ANTHROPIC_CREDENTIAL".into(), "cred".into());
+        env_abrir.insert("CLAUDE_CODE_CREDENTIALS".into(), "creds".into());
         env_abrir.insert("CLAUDE_CODE_OAUTH_SCOPES".into(), "user:inference".into());
         env_abrir.insert("claude_code_oauth_scopes".into(), "org:create_api_key".into());
         env_abrir.insert(
@@ -718,37 +817,81 @@ mod tests {
         env_abrir.insert("DISABLE_TELEMETRY".into(), "1".into());
         env_abrir.insert("MAX_THINKING_TOKENS".into(), "8000".into());
 
-        let env = montar_env(&env_abrir, &pastas, &config_dir);
+        let env = montar_env(&env_abrir, &pastas, &terminal_dir).unwrap();
 
         let system_root = std::env::var("SystemRoot")
             .or_else(|_| std::env::var("windir"))
             .unwrap_or_else(|_| r"C:\Windows".to_string());
         let system32 = PathBuf::from(&system_root).join("System32");
-        let powershell_dir = system32.join("WindowsPowerShell").join("v1.0");
-        let esperado_path = format!(
-            "{};{}",
-            system32.to_string_lossy(),
-            powershell_dir.to_string_lossy()
-        );
+        let esperado_path = if Path::new(GIT_EXE_PADRAO).is_file() {
+            format!(
+                "{};{};{}",
+                terminal_dir.to_string_lossy(),
+                GIT_CMD_PADRAO,
+                system32.to_string_lossy()
+            )
+        } else {
+            format!(
+                "{};{}",
+                terminal_dir.to_string_lossy(),
+                system32.to_string_lossy()
+            )
+        };
 
-        assert_eq!(env.get("PATH").map(String::as_str), Some(esperado_path.as_str()));
-        assert_eq!(env.get("USERPROFILE").map(String::as_str), Some(r"C:\motor\perfil"));
-        assert_eq!(env.get("HOME").map(String::as_str), Some(r"C:\motor\perfil"));
+        let path_final = env.get("PATH").map(String::as_str).unwrap();
+        assert_eq!(path_final, esperado_path.as_str());
+        assert!(
+            !path_final.to_ascii_lowercase().contains("windowspowershell"),
+            "PATH não pode incluir PowerShell 5.1: {path_final}"
+        );
+        assert_eq!(
+            env.get("USERPROFILE").map(String::as_str),
+            Some(r"C:\motor\processos\proc_1\perfil")
+        );
+        assert_eq!(
+            env.get("HOME").map(String::as_str),
+            Some(r"C:\motor\processos\proc_1\perfil")
+        );
         assert_eq!(
             env.get("APPDATA").map(String::as_str),
-            Some(r"C:\motor\perfil\AppData\Roaming")
+            Some(r"C:\motor\processos\proc_1\perfil\AppData\Roaming")
         );
         assert_eq!(
             env.get("LOCALAPPDATA").map(String::as_str),
-            Some(r"C:\motor\perfil\AppData\Local")
+            Some(r"C:\motor\processos\proc_1\perfil\AppData\Local")
         );
-        assert_eq!(env.get("TEMP").map(String::as_str), Some(r"C:\motor\tmp"));
-        assert_eq!(env.get("TMP").map(String::as_str), Some(r"C:\motor\tmp"));
+        assert_eq!(
+            env.get("TEMP").map(String::as_str),
+            Some(r"C:\motor\processos\proc_1\tmp")
+        );
+        assert_eq!(
+            env.get("TMP").map(String::as_str),
+            Some(r"C:\motor\processos\proc_1\tmp")
+        );
         assert_eq!(
             env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
-            Some(r"C:\motor\sessoes\proc_1")
+            Some(r"C:\motor\processos\proc_1\config")
         );
+        assert_eq!(
+            env.get("DOTNET_STARTUP_HOOKS").map(String::as_str),
+            Some(r"C:\motor\terminal\gancho.dll")
+        );
+        assert_eq!(
+            env.get("DOTNET_EnableDiagnostics").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("POWERSHELL_TELEMETRY_OPTOUT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("POWERSHELL_UPDATECHECK").map(String::as_str),
+            Some("Off")
+        );
+        assert!(!env.get("PATHEXT").map(String::is_empty).unwrap_or(true));
         assert!(!env.contains_key("CLAUDE_CODE_GIT_BASH_PATH"));
+        assert!(!env.contains_key("COMPUTERNAME"));
+        assert!(!env.contains_key("GH_TOKEN"));
         assert_eq!(
             env.get("CLAUDE_CODE_USE_POWERSHELL_TOOL").map(String::as_str),
             Some("1")
@@ -771,6 +914,10 @@ mod tests {
         );
         assert!(!env.contains_key("ANTHROPIC_API_KEY"));
         assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        assert!(!env.contains_key("CLAUDE_CODE_CUSTOM_SECRET"));
+        assert!(!env.contains_key("MCP_PASSWORD"));
+        assert!(!env.contains_key("ANTHROPIC_CREDENTIAL"));
+        assert!(!env.contains_key("CLAUDE_CODE_CREDENTIALS"));
         assert!(!env.contains_key("CLAUDE_CODE_OAUTH_SCOPES"));
         assert!(!env.contains_key("claude_code_oauth_scopes"));
         assert_eq!(
@@ -784,6 +931,50 @@ mod tests {
         assert_eq!(env.get("MCP_TIMEOUT").map(String::as_str), Some("5000"));
         assert_eq!(env.get("DISABLE_TELEMETRY").map(String::as_str), Some("1"));
         assert_eq!(env.get("MAX_THINKING_TOKENS").map(String::as_str), Some("8000"));
+    }
+
+    #[test]
+    fn montar_env_recusa_terminal_com_ponto_e_virgula() {
+        let motor = super::super::pastas::Pastas::de_base(PathBuf::from(r"C:\motor"));
+        let pastas = motor.para_processo("proc_1").unwrap();
+        let err = montar_env(&BTreeMap::new(), &pastas, Path::new(r"C:\motor;ruim\terminal"))
+            .expect_err("caminho do terminal com ';' deve ser recusado");
+        assert!(err.contains(';'));
+    }
+
+    #[test]
+    fn montar_env_aplica_pathext_padrao_e_monta_path_com_e_sem_git() {
+        let motor = super::super::pastas::Pastas::de_base(PathBuf::from(r"C:\motor"));
+        let pastas = motor.para_processo("proc_1").unwrap();
+        let terminal = Path::new(r"C:\motor\terminal");
+
+        let ler_sem_pathext = |nome: &str| match nome {
+            "SystemRoot" => Some(r"C:\Windows".to_string()),
+            "windir" => Some(r"C:\Windows".to_string()),
+            "SystemDrive" => Some("C:".to_string()),
+            "NUMBER_OF_PROCESSORS" => Some("8".to_string()),
+            "PROCESSOR_ARCHITECTURE" => Some("AMD64".to_string()),
+            "OS" => Some("Windows_NT".to_string()),
+            _ => None,
+        };
+
+        let com_git = montar_env_com(&BTreeMap::new(), &pastas, terminal, ler_sem_pathext, true)
+            .expect("env com git");
+        assert_eq!(
+            com_git.get("PATHEXT").map(String::as_str),
+            Some(".COM;.EXE;.BAT;.CMD")
+        );
+        assert_eq!(
+            com_git.get("PATH").map(String::as_str),
+            Some(r"C:\motor\terminal;C:\Program Files\Git\cmd;C:\Windows\System32")
+        );
+
+        let sem_git = montar_env_com(&BTreeMap::new(), &pastas, terminal, ler_sem_pathext, false)
+            .expect("env sem git");
+        assert_eq!(
+            sem_git.get("PATH").map(String::as_str),
+            Some(r"C:\motor\terminal;C:\Windows\System32")
+        );
     }
 
     #[test]
@@ -826,12 +1017,22 @@ mod tests {
             "ANTHROPIC_AUTH_TOKEN",
             "anthropic_auth_token",
             "Anthropic_Auth_Token",
+            "CLAUDE_CODE_EXTRA_TOKEN",
+            "claude_code_oauth_token",
+            "ANTHROPIC_CUSTOM_KEY",
+            "MCP_SECRET",
+            "claude_agent_sdk_secret",
+            "DISABLE_PASSWORD",
+            "MCP_CREDENTIAL",
+            "ANTHROPIC_CREDENTIALS",
+            "GH_TOKEN",
         ] {
             assert!(!chave_env_permitida(negada), "deveria negar {negada}");
         }
 
         assert!(chave_env_permitida("ANTHROPIC_BASE_URL"));
         assert!(chave_env_permitida("CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(chave_env_permitida("MAX_THINKING_TOKENS"));
     }
 
     #[test]
