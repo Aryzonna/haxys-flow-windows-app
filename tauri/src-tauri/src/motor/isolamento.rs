@@ -126,14 +126,15 @@ fn montar_bloco_ambiente(env: &HashMap<String, String>) -> Result<Vec<u16>, Stri
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fs::{File, OpenOptions};
     use std::io::ErrorKind;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::FromRawHandle;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::Duration;
 
     use windows::core::{w, Error as WinError, BOOL, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
@@ -153,15 +154,20 @@ mod imp {
         DeriveAppContainerSidFromAppContainerName,
     };
     use windows::Win32::Security::{
-        AclSizeInformation, CreateRestrictedToken, DeleteAce, EqualSid, FreeSid, GetAce,
-        GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-        GetTokenInformation, IsValidSid, SetTokenInformation, TokenDefaultDacl, TokenGroups,
-        TokenIsAppContainer, TokenUser, ACCESS_ALLOWED_ACE, ACE_FLAGS, ACE_HEADER, ACL,
-        ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        DISABLE_MAX_PRIVILEGE, INHERITED_ACE, NO_INHERITANCE, OBJECT_INHERIT_ACE,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_CAPABILITIES, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS,
-        TOKEN_DEFAULT_DACL, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+        AclSizeInformation, CreateRestrictedToken, CreateWellKnownSid, DeleteAce, EqualSid,
+        FreeSid, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, GetSidSubAuthority, GetSidSubAuthorityCount,
+        GetTokenInformation, IsValidSid, SetTokenInformation, TokenDefaultDacl, TokenElevation,
+        TokenElevationType, TokenElevationTypeFull, TokenGroups, TokenIntegrityLevel,
+        TokenIsAppContainer, TokenUser, WinBuiltinAdministratorsSid, WinLowLabelSid,
+        ACCESS_ALLOWED_ACE, ACE_FLAGS, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, INHERITED_ACE,
+        NO_INHERITANCE, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+        SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ALL_ACCESS,
+        TOKEN_DEFAULT_DACL, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS,
+        TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+        WELL_KNOWN_SID_TYPE,
     };
     use windows::Win32::Storage::FileSystem::{
         DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -176,8 +182,8 @@ mod imp {
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows::Win32::System::SystemServices::{
-        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SE_GROUP_ENABLED, SE_GROUP_LOGON_ID,
-        SE_GROUP_USE_FOR_DENY_ONLY,
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_MANDATORY_LOW_RID,
+        SE_GROUP_ENABLED, SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID, SE_GROUP_USE_FOR_DENY_ONLY,
     };
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
@@ -197,6 +203,15 @@ mod imp {
     const LIMITE_PROCESSOS_ATIVOS_JOB: u32 = 64;
     const LIMITE_MEMORIA_JOB_BYTES: usize = 4usize.saturating_mul(1024 * 1024 * 1024);
     const JOB_UILIMIT_ALL_MASK: u32 = 0xFF;
+    const TENTATIVAS_REMOCAO_ACE: usize = 3;
+    const ESPERA_REMOCAO_ACE: Duration = Duration::from_millis(25);
+
+    /// Trava global do processo para serializar leitura-alteração-gravação de DACL.
+    static TRAVA_DACL: Mutex<()> = Mutex::new(());
+
+    fn travar_dacl() -> MutexGuard<'static, ()> {
+        TRAVA_DACL.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// `WinBase.h`: abre o próprio reparse point sem seguir o alvo.
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -211,11 +226,19 @@ mod imp {
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
 
+    struct EstadoVagas {
+        livres: VecDeque<String>,
+        quarentena: Vec<String>,
+        em_uso: HashMap<String, Vec<PathBuf>>,
+    }
+
     /// Conjunto fixo de containers preparado com SIDs da sessão atual e ACLs estáveis aplicadas.
     pub struct Isolamento {
         logon_sid: String,
         usuario_sid: String,
-        vagas: Arc<Mutex<VecDeque<String>>>,
+        tem_admin_sid: bool,
+        sids_conhecidos: Arc<HashSet<String>>,
+        estado: Arc<Mutex<EstadoVagas>>,
         total_vagas: usize,
     }
 
@@ -225,9 +248,13 @@ mod imp {
         sid_texto: String,
         logon_sid: String,
         usuario_sid: String,
-        vagas: Arc<Mutex<VecDeque<String>>>,
+        tem_admin_sid: bool,
+        sids_conhecidos: Arc<HashSet<String>>,
+        estado: Arc<Mutex<EstadoVagas>>,
         cwds_concedidos: Vec<PathBuf>,
         encerrada: bool,
+        #[cfg(test)]
+        simular_falha_remocao_ace: bool,
     }
 
     /// Processo filho iniciado suspenso dentro de uma vaga própria, preso em Job Object obrigatório.
@@ -345,33 +372,137 @@ mod imp {
         Associar,
     }
 
-    /// Prepara o conjunto fixo `HaxysFlow.Agente.1..6`, apaga o perfil antigo `HaxysFlow.Motor`
-    /// e aplica as ACLs estáveis nas pastas do motor.
+    /// Remove perfis antigos `HaxysFlow.Agente.*`, apaga `processos/*` sem seguir links
+    /// e percorre a árvore `trabalho` sem seguir reparse points tirando toda ACE explícita
+    /// dos 6 SIDs de pacote e de qualquer `S-1-5-5-*`.
+    pub fn limpar_sobras(pastas: &Pastas) -> Result<(), String> {
+        limpar_sobras_para_nomes(&NOMES, pastas)
+    }
+
+    fn limpar_sobras_para_nomes(nomes: &[&str], pastas: &Pastas) -> Result<(), String> {
+        for nome in nomes {
+            remover_perfil_se_existir(nome)?;
+        }
+
+        // Apaga processos/* sem seguir symlinks ou junctions.
+        let _guarda_proc = abrir_diretorio_sem_reparse(&pastas.processos)?;
+        let entradas_proc = std::fs::read_dir(&pastas.processos).map_err(|e| {
+            format!(
+                "falha ao listar '{}' para limpar sobras: {e}",
+                pastas.processos.display()
+            )
+        })?;
+        for entrada in entradas_proc {
+            let entrada = entrada.map_err(|e| {
+                format!(
+                    "falha ao ler entrada de '{}' para limpar sobras: {e}",
+                    pastas.processos.display()
+                )
+            })?;
+            super::pastas::remover_sem_seguir_links(&entrada.path())?;
+        }
+        drop(_guarda_proc);
+
+        let mut sids_alvo_texto: HashSet<String> = HashSet::new();
+        for nome in nomes.iter().chain(NOMES.iter()) {
+            sids_alvo_texto.insert(derivar_sid_texto_appcontainer(nome)?);
+        }
+        if let Ok(sid_antigo) = derivar_sid_texto_appcontainer(NOME_PERFIL_ANTIGO) {
+            sids_alvo_texto.insert(sid_antigo);
+        }
+        let mut sids_alvo = Vec::with_capacity(sids_alvo_texto.len());
+        for s in &sids_alvo_texto {
+            sids_alvo.push(converter_texto_para_sid(s)?);
+        }
+
+        // Percorre a árvore `trabalho` sem seguir reparse points.
+        let _guarda_trabalho = abrir_diretorio_sem_reparse(&pastas.trabalho)?;
+        limpar_aces_explicitas_em_pasta(&pastas.trabalho, &sids_alvo)?;
+        drop(_guarda_trabalho);
+
+        let mut pilha = vec![pastas.trabalho.clone()];
+        while let Some(dir) = pilha.pop() {
+            let entradas = std::fs::read_dir(&dir).map_err(|e| {
+                format!(
+                    "falha ao listar '{}' ao limpar sobras em trabalho: {e}",
+                    dir.display()
+                )
+            })?;
+            for entrada in entradas {
+                let entrada = entrada.map_err(|e| {
+                    format!(
+                        "falha ao ler entrada de '{}' ao limpar sobras em trabalho: {e}",
+                        dir.display()
+                    )
+                })?;
+                let caminho = entrada.path();
+                let meta = std::fs::symlink_metadata(&caminho).map_err(|e| {
+                    format!(
+                        "falha ao inspecionar '{}' ao limpar sobras em trabalho: {e}",
+                        caminho.display()
+                    )
+                })?;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    continue;
+                }
+                if meta.is_dir() {
+                    limpar_aces_explicitas_em_pasta(&caminho, &sids_alvo)?;
+                    pilha.push(caminho);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Prepara o conjunto fixo `HaxysFlow.Agente.1..6`, limpa sobras anteriores, apaga o perfil
+    /// antigo `HaxysFlow.Motor` e aplica as ACLs estáveis nas pastas do motor.
     pub fn preparar(pastas: &Pastas) -> Result<Isolamento, String> {
-        let sid_antigo = derivar_sid_texto_appcontainer(NOME_PERFIL_ANTIGO).ok();
-        let _ = remover_perfil_se_existir(NOME_PERFIL_ANTIGO);
-        preparar_interno(&NOMES, pastas, sid_antigo.as_deref())
+        preparar_interno(&NOMES, pastas, true)
     }
 
     /// Prepara um conjunto de nomes específico (usado em testes com nomes próprios).
     pub fn preparar_com_nomes(nomes: &[&str], pastas: &Pastas) -> Result<Isolamento, String> {
-        preparar_interno(nomes, pastas, None)
+        preparar_interno(nomes, pastas, false)
     }
 
     fn preparar_interno(
         nomes: &[&str],
         pastas: &Pastas,
-        sid_antigo_remover: Option<&str>,
+        limpar_perfil_antigo: bool,
     ) -> Result<Isolamento, String> {
         if nomes.is_empty() {
             return Err("lista de nomes de containers não pode estar vazia".into());
         }
 
-        let (usuario_sid, logon_sid) = obter_sids_token_atual()?;
+        let info = obter_info_token_atual()?;
+        if deve_recusar_por_elevacao(info.elevado, info.tem_admin_sid, info.tipo_elevacao) {
+            return Err(
+                "O Haxys Flow está sendo executado elevado com UAC ativo. Abra o Haxys Flow sem \"Executar como administrador\"."
+                    .into(),
+            );
+        }
+
+        let sid_antigo_remover = if limpar_perfil_antigo {
+            let sid_antigo = derivar_sid_texto_appcontainer(NOME_PERFIL_ANTIGO).ok();
+            let _ = remover_perfil_se_existir(NOME_PERFIL_ANTIGO);
+            sid_antigo
+        } else {
+            None
+        };
+
+        // Limpa sobras (perfis antigos, processos/* e ACEs residuais em trabalho) ANTES de liberar qualquer vaga.
+        limpar_sobras_para_nomes(nomes, pastas)?;
 
         let mut sids_pacotes: Vec<String> = Vec::with_capacity(nomes.len());
         for nome in nomes {
             sids_pacotes.push(derivar_sid_texto_appcontainer(nome)?);
+        }
+        let mut sids_conhecidos: HashSet<String> = sids_pacotes.iter().cloned().collect();
+        for nome in NOMES {
+            if let Ok(s) = derivar_sid_texto_appcontainer(nome) {
+                sids_conhecidos.insert(s);
+            }
         }
 
         // Recusa reparse point em qualquer raiz antes de alterar qualquer ACL.
@@ -383,7 +514,7 @@ mod imp {
         }
 
         let mut sids_conceder: Vec<&str> = sids_pacotes.iter().map(String::as_str).collect();
-        sids_conceder.push(logon_sid.as_str());
+        sids_conceder.push(info.logon_sid.as_str());
 
         let rx = (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).0;
         let heranca_oici = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
@@ -395,7 +526,7 @@ mod imp {
                 rx,
                 heranca_oici,
                 true,
-                sid_antigo_remover,
+                sid_antigo_remover.as_deref(),
             )?;
         }
         for pasta in nao_herdaveis {
@@ -405,7 +536,7 @@ mod imp {
                 rx,
                 NO_INHERITANCE,
                 true,
-                sid_antigo_remover,
+                sid_antigo_remover.as_deref(),
             )?;
         }
 
@@ -415,9 +546,15 @@ mod imp {
         let total_vagas = vagas.len();
 
         Ok(Isolamento {
-            logon_sid,
-            usuario_sid,
-            vagas: Arc::new(Mutex::new(vagas)),
+            logon_sid: info.logon_sid,
+            usuario_sid: info.usuario_sid,
+            tem_admin_sid: info.tem_admin_sid,
+            sids_conhecidos: Arc::new(sids_conhecidos),
+            estado: Arc::new(Mutex::new(EstadoVagas {
+                livres: vagas,
+                quarentena: Vec::new(),
+                em_uso: HashMap::new(),
+            })),
             total_vagas,
         })
     }
@@ -435,17 +572,27 @@ mod imp {
 
         /// Quantidade de vagas livres no momento.
         pub fn vagas_livres(&self) -> usize {
-            self.vagas
+            self.estado
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .livres
+                .len()
+        }
+
+        /// Quantidade de vagas em quarentena no momento (por falha ao remover ACE do `cwd`).
+        pub fn vagas_em_quarentena(&self) -> usize {
+            self.estado
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .quarentena
                 .len()
         }
 
         /// Reserva uma vaga livre e cria (ou recria) o perfil AppContainer correspondente.
         pub fn reservar(&self) -> Result<Vaga, String> {
             let nome = {
-                let mut guarda = self.vagas.lock().unwrap_or_else(|e| e.into_inner());
-                guarda.pop_front()
+                let mut guarda = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+                guarda.livres.pop_front()
             }
             .ok_or_else(|| {
                 format!(
@@ -460,13 +607,17 @@ mod imp {
                     sid_texto,
                     logon_sid: self.logon_sid.clone(),
                     usuario_sid: self.usuario_sid.clone(),
-                    vagas: Arc::clone(&self.vagas),
+                    tem_admin_sid: self.tem_admin_sid,
+                    sids_conhecidos: Arc::clone(&self.sids_conhecidos),
+                    estado: Arc::clone(&self.estado),
                     cwds_concedidos: Vec::new(),
                     encerrada: false,
+                    #[cfg(test)]
+                    simular_falha_remocao_ace: false,
                 }),
                 Err(e) => {
-                    let mut guarda = self.vagas.lock().unwrap_or_else(|e| e.into_inner());
-                    guarda.push_back(nome);
+                    let mut guarda = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+                    guarda.livres.push_back(nome);
                     Err(e)
                 }
             }
@@ -482,6 +633,11 @@ mod imp {
         /// Representação textual do SID do AppContainer desta vaga (`S-1-15-2-...`).
         pub fn sid_texto(&self) -> &str {
             &self.sid_texto
+        }
+
+        #[cfg(test)]
+        pub(super) fn simular_falha_remocao_ace_para_teste(&mut self) {
+            self.simular_falha_remocao_ace = true;
         }
 
         /// Concede Modify herdável para este pacote e o logon SID em `config`, `perfil`, `tmp` e `cwd`
@@ -503,19 +659,13 @@ mod imp {
 
             let sids = [self.sid_texto.as_str(), self.logon_sid.as_str()];
             let rx = (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).0;
-            let modify =
-                (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE).0;
-            let heranca_oici = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-
             aplicar_acls_em_pasta(&pastas_proc.raiz, &sids, rx, NO_INHERITANCE, false, None)?;
-            aplicar_acls_em_pasta(&pastas_proc.config, &sids, modify, heranca_oici, false, None)?;
-            aplicar_acls_em_pasta(&pastas_proc.perfil, &sids, modify, heranca_oici, false, None)?;
-            aplicar_acls_em_pasta(&pastas_proc.tmp, &sids, modify, heranca_oici, false, None)?;
-            aplicar_acls_em_pasta(cwd, &sids, modify, heranca_oici, false, None)?;
-
-            if !self.cwds_concedidos.iter().any(|p| p == cwd) {
-                self.cwds_concedidos.push(cwd.to_path_buf());
-            }
+            self.conceder_subpastas_e_cwd(
+                &pastas_proc.config,
+                &pastas_proc.perfil,
+                &pastas_proc.tmp,
+                cwd,
+            )?;
 
             drop((g_raiz, g_cfg, g_perf, g_tmp, g_cwd));
             Ok(())
@@ -538,6 +688,19 @@ mod imp {
             let g_tmp = abrir_diretorio_sem_reparse(tmp)?;
             let g_cwd = abrir_diretorio_sem_reparse(cwd)?;
 
+            self.conceder_subpastas_e_cwd(config, perfil, tmp, cwd)?;
+
+            drop((g_cfg, g_perf, g_tmp, g_cwd));
+            Ok(())
+        }
+
+        fn conceder_subpastas_e_cwd(
+            &mut self,
+            config: &Path,
+            perfil: &Path,
+            tmp: &Path,
+            cwd: &Path,
+        ) -> Result<(), String> {
             let sids = [self.sid_texto.as_str(), self.logon_sid.as_str()];
             let modify =
                 (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE).0;
@@ -546,13 +709,89 @@ mod imp {
             aplicar_acls_em_pasta(config, &sids, modify, heranca_oici, false, None)?;
             aplicar_acls_em_pasta(perfil, &sids, modify, heranca_oici, false, None)?;
             aplicar_acls_em_pasta(tmp, &sids, modify, heranca_oici, false, None)?;
-            aplicar_acls_em_pasta(cwd, &sids, modify, heranca_oici, false, None)?;
+            self.aplicar_acls_cwd(cwd, &sids, modify, heranca_oici)?;
 
             if !self.cwds_concedidos.iter().any(|p| p == cwd) {
                 self.cwds_concedidos.push(cwd.to_path_buf());
             }
+            Ok(())
+        }
 
-            drop((g_cfg, g_perf, g_tmp, g_cwd));
+        fn aplicar_acls_cwd(
+            &self,
+            cwd: &Path,
+            sids_texto: &[&str],
+            permissoes: u32,
+            heranca: ACE_FLAGS,
+        ) -> Result<(), String> {
+            let cwd_norm = normalizar_caminho_cwd(cwd);
+            let _trava = travar_dacl();
+            let (_sd_guard, old_dacl, protegida) = ler_dacl_e_protecao(cwd)?;
+
+            if !old_dacl.is_null() {
+                let mut size_info = ACL_SIZE_INFORMATION::default();
+                unsafe {
+                    GetAclInformation(
+                        old_dacl,
+                        (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+                        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                        AclSizeInformation,
+                    )
+                }
+                .map_err(|e| format!("GetAclInformation falhou para '{}': {e}", cwd.display()))?;
+
+                for idx in 0..size_info.AceCount {
+                    let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                    unsafe { GetAce(old_dacl, idx, &mut ace_ptr) }.map_err(|e| {
+                        format!("GetAce({idx}) falhou para '{}': {e}", cwd.display())
+                    })?;
+                    let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+                    if let Some(sid) = extrair_sid_da_ace(ace_ptr, header) {
+                        if let Ok(sid_ace) = sid_para_texto(sid) {
+                            if sid_ace != self.sid_texto && self.sids_conhecidos.contains(&sid_ace)
+                            {
+                                let em_uso_aqui = {
+                                    let estado =
+                                        self.estado.lock().unwrap_or_else(|e| e.into_inner());
+                                    estado
+                                        .em_uso
+                                        .get(&sid_ace)
+                                        .is_some_and(|lista| lista.iter().any(|p| p == &cwd_norm))
+                                };
+                                if !em_uso_aqui {
+                                    return Err(format!(
+                                        "diretório '{}' possui ACE residual de outra vaga ('{sid_ace}') que não está em uso neste diretório",
+                                        cwd.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            limpar_aces_antigas_interno(
+                old_dacl,
+                protegida,
+                LimpezaLogon::RemoverExceto(self.logon_sid.as_str()),
+                None,
+                cwd,
+            )?;
+
+            aplicar_explicit_entries_e_gravar(
+                cwd,
+                old_dacl,
+                protegida,
+                sids_texto,
+                permissoes,
+                heranca,
+            )?;
+
+            let mut estado = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+            let lista = estado.em_uso.entry(self.sid_texto.clone()).or_default();
+            if !lista.iter().any(|p| p == &cwd_norm) {
+                lista.push(cwd_norm);
+            }
             Ok(())
         }
 
@@ -734,7 +973,11 @@ mod imp {
                 }
             };
 
-            if let Err(e) = conferir_token_filho(processo_guard.0, &self.usuario_sid) {
+            if let Err(e) = conferir_token_filho(
+                processo_guard.0,
+                &self.usuario_sid,
+                self.tem_admin_sid,
+            ) {
                 unsafe {
                     let _ = TerminateJobObject(job_guard.0, 1);
                 }
@@ -769,20 +1012,70 @@ mod imp {
             self.encerrada = true;
 
             let mut erros = Vec::new();
+            let mut falhou_remocao_cwd = false;
             let cwds = std::mem::take(&mut self.cwds_concedidos);
             for cwd in cwds {
-                if let Err(e) = remover_sid_de_pasta_se_existir(&cwd, &self.sid_texto) {
+                let mut ultimo_erro = None;
+                for tentativa in 0..TENTATIVAS_REMOCAO_ACE {
+                    let res = {
+                        #[cfg(test)]
+                        {
+                            if self.simular_falha_remocao_ace {
+                                Err(format!(
+                                    "falha simulada ao remover ACE do cwd '{}'",
+                                    cwd.display()
+                                ))
+                            } else {
+                                remover_sid_de_pasta_se_existir(&cwd, &self.sid_texto)
+                            }
+                        }
+                        #[cfg(not(test))]
+                        {
+                            remover_sid_de_pasta_se_existir(&cwd, &self.sid_texto)
+                        }
+                    };
+                    match res {
+                        Ok(()) => {
+                            ultimo_erro = None;
+                            break;
+                        }
+                        Err(e) => {
+                            ultimo_erro = Some(e);
+                            if tentativa + 1 < TENTATIVAS_REMOCAO_ACE {
+                                std::thread::sleep(ESPERA_REMOCAO_ACE);
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = ultimo_erro {
+                    falhou_remocao_cwd = true;
                     erros.push(e);
                 }
+            }
+
+            {
+                let mut guarda = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+                guarda.em_uso.remove(&self.sid_texto);
             }
 
             if let Err(e) = remover_perfil_se_existir(&self.nome) {
                 erros.push(e);
             }
 
-            {
-                let mut guarda = self.vagas.lock().unwrap_or_else(|e| e.into_inner());
-                guarda.push_back(self.nome.clone());
+            if falhou_remocao_cwd {
+                {
+                    let mut guarda = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+                    guarda.quarentena.push(self.nome.clone());
+                }
+                crate::log_warn!(
+                    "isolamento: vaga '{}' ({}) colocada em quarentena até o próximo preparar por falha ao remover ACE do cwd: {}",
+                    self.nome,
+                    self.sid_texto,
+                    erros.join("; ")
+                );
+            } else {
+                let mut guarda = self.estado.lock().unwrap_or_else(|e| e.into_inner());
+                guarda.livres.push_back(self.nome.clone());
             }
 
             if erros.is_empty() {
@@ -1033,7 +1326,38 @@ mod imp {
         Ok(buf)
     }
 
-    fn obter_sids_token_atual() -> Result<(String, String), String> {
+    struct InfoTokenAtual {
+        usuario_sid: String,
+        logon_sid: String,
+        tem_admin_sid: bool,
+        elevado: bool,
+        tipo_elevacao: TOKEN_ELEVATION_TYPE,
+    }
+
+    fn criar_sid_conhecido(tipo: WELL_KNOWN_SID_TYPE) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = buf.len() as u32;
+        unsafe {
+            CreateWellKnownSid(
+                tipo,
+                None,
+                Some(PSID(buf.as_mut_ptr().cast())),
+                &mut size,
+            )
+        }
+        .map_err(|e| format!("CreateWellKnownSid falhou: {e}"))?;
+        Ok(buf)
+    }
+
+    pub(super) fn deve_recusar_por_elevacao(
+        elevado: bool,
+        tem_admin_sid: bool,
+        tipo_elevacao: TOKEN_ELEVATION_TYPE,
+    ) -> bool {
+        elevado && tem_admin_sid && tipo_elevacao == TokenElevationTypeFull
+    }
+
+    fn obter_info_token_atual() -> Result<InfoTokenAtual, String> {
         let mut token = HANDLE::default();
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
             .map_err(|e| format!("OpenProcessToken falhou: {e}"))?;
@@ -1055,7 +1379,44 @@ mod imp {
             .ok_or_else(|| "SID da sessão de logon (SE_GROUP_LOGON_ID) ausente no token".to_string())?;
         let logon_sid = sid_para_texto(logon_group.Sid)?;
 
-        Ok((usuario_sid, logon_sid))
+        let mut admins_buf = criar_sid_conhecido(WinBuiltinAdministratorsSid)?;
+        let admins_sid = PSID(admins_buf.as_mut_ptr().cast());
+        let tem_admin_sid = slice
+            .iter()
+            .any(|g| unsafe { EqualSid(g.Sid, admins_sid) }.is_ok());
+
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token_guard.0,
+                TokenElevation,
+                Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret,
+            )
+        }
+        .map_err(|e| format!("GetTokenInformation(TokenElevation) falhou: {e}"))?;
+
+        let mut tipo_elevacao = TOKEN_ELEVATION_TYPE::default();
+        unsafe {
+            GetTokenInformation(
+                token_guard.0,
+                TokenElevationType,
+                Some((&mut tipo_elevacao as *mut TOKEN_ELEVATION_TYPE).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+                &mut ret,
+            )
+        }
+        .map_err(|e| format!("GetTokenInformation(TokenElevationType) falhou: {e}"))?;
+
+        Ok(InfoTokenAtual {
+            usuario_sid,
+            logon_sid,
+            tem_admin_sid,
+            elevado: elev.TokenIsElevated != 0,
+            tipo_elevacao,
+        })
     }
 
     fn criar_token_enfraquecido(
@@ -1069,10 +1430,28 @@ mod imp {
         let token_atual = HandleSeguro(token_atual);
 
         let user_sid = converter_texto_para_sid(usuario_sid)?;
-        let disable = [SID_AND_ATTRIBUTES {
+        let mut admins_buf = criar_sid_conhecido(WinBuiltinAdministratorsSid)?;
+        let admins_sid = PSID(admins_buf.as_mut_ptr().cast());
+
+        let groups_buf = ler_token_info(token_atual.0, TokenGroups)?;
+        let groups = unsafe { &*(groups_buf.as_ptr() as *const TOKEN_GROUPS) };
+        let groups_slice = unsafe {
+            std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize)
+        };
+        let tem_admin = groups_slice
+            .iter()
+            .any(|g| unsafe { EqualSid(g.Sid, admins_sid) }.is_ok());
+
+        let mut disable = vec![SID_AND_ATTRIBUTES {
             Sid: user_sid.psid(),
             Attributes: 0,
         }];
+        if tem_admin {
+            disable.push(SID_AND_ATTRIBUTES {
+                Sid: admins_sid,
+                Attributes: 0,
+            });
+        }
 
         let mut token_restrito = HANDLE::default();
         unsafe {
@@ -1087,6 +1466,24 @@ mod imp {
         }
         .map_err(|e| format!("CreateRestrictedToken falhou: {e}"))?;
         let token_restrito = HandleSeguro(token_restrito);
+
+        let mut low_buf = criar_sid_conhecido(WinLowLabelSid)?;
+        let low_sid = PSID(low_buf.as_mut_ptr().cast());
+        let integrity = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: low_sid,
+                Attributes: SE_GROUP_INTEGRITY as u32,
+            },
+        };
+        unsafe {
+            SetTokenInformation(
+                token_restrito.0,
+                TokenIntegrityLevel,
+                (&integrity as *const TOKEN_MANDATORY_LABEL).cast(),
+                std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+            )
+        }
+        .map_err(|e| format!("SetTokenInformation(TokenIntegrityLevel) falhou: {e}"))?;
 
         let sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;{logon_sid})(A;;GA;;;{pacote_sid})");
         let sddl_w = para_utf16_nulo(&sddl)?;
@@ -1196,7 +1593,11 @@ mod imp {
         }
     }
 
-    fn conferir_token_filho(processo: HANDLE, usuario_sid_texto: &str) -> Result<(), String> {
+    fn conferir_token_filho(
+        processo: HANDLE,
+        usuario_sid_texto: &str,
+        exigir_admin_deny_only: bool,
+    ) -> Result<(), String> {
         let mut token_filho = HANDLE::default();
         unsafe { OpenProcessToken(processo, TOKEN_QUERY, &mut token_filho) }
             .map_err(|e| format!("OpenProcessToken(filho) falhou: {e}"))?;
@@ -1234,7 +1635,8 @@ mod imp {
             );
         }
 
-        // Defesa adicional: garante que o SID do usuário não aparece habilitado em TokenGroups.
+        // Garante que o SID do usuário não está habilitado em TokenGroups e que S-1-5-32-544
+        // (Administradores) está deny-only quando presente (ou exigido pelo token pai).
         let grupos_buf = ler_token_info(token_guard.0, TokenGroups)?;
         let grupos = unsafe { &*(grupos_buf.as_ptr() as *const TOKEN_GROUPS) };
         let slice = unsafe {
@@ -1245,6 +1647,48 @@ mod imp {
                 && (g.Attributes & (SE_GROUP_ENABLED as u32)) != 0
         }) {
             return Err("SID do usuário apareceu habilitado em TokenGroups do filho".into());
+        }
+
+        let mut admins_buf = criar_sid_conhecido(WinBuiltinAdministratorsSid)?;
+        let admins_sid = PSID(admins_buf.as_mut_ptr().cast());
+        let admin_grupo = slice
+            .iter()
+            .find(|g| unsafe { EqualSid(g.Sid, admins_sid) }.is_ok());
+        match admin_grupo {
+            Some(g) => {
+                let deny_only = (g.Attributes & (SE_GROUP_USE_FOR_DENY_ONLY as u32)) != 0;
+                let habilitado = (g.Attributes & (SE_GROUP_ENABLED as u32)) != 0;
+                if !deny_only || habilitado {
+                    return Err(
+                        "SID de Administradores (S-1-5-32-544) não está deny-only (SE_GROUP_USE_FOR_DENY_ONLY) no token do filho"
+                            .into(),
+                    );
+                }
+            }
+            None if exigir_admin_deny_only => {
+                return Err(
+                    "SID de Administradores (S-1-5-32-544) ausente como deny-only no token do filho"
+                        .into(),
+                );
+            }
+            None => {}
+        }
+
+        // Confere que o nível de integridade do filho é baixo (SECURITY_MANDATORY_LOW_RID).
+        let il_buf = ler_token_info(token_guard.0, TokenIntegrityLevel)?;
+        let tml = unsafe { &*(il_buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+        if tml.Label.Sid.is_invalid() || !unsafe { IsValidSid(tml.Label.Sid) }.as_bool() {
+            return Err("SID de integridade do token do filho inválido".into());
+        }
+        let sub_count = unsafe { *GetSidSubAuthorityCount(tml.Label.Sid) };
+        if sub_count == 0 {
+            return Err("SID de integridade do token do filho sem subautoridades".into());
+        }
+        let rid = unsafe { *GetSidSubAuthority(tml.Label.Sid, u32::from(sub_count - 1)) };
+        if rid != SECURITY_MANDATORY_LOW_RID as u32 {
+            return Err(format!(
+                "nível de integridade do token do filho não é baixo (RID=0x{rid:x})"
+            ));
         }
 
         Ok(())
@@ -1309,10 +1753,20 @@ mod imp {
         None
     }
 
-    fn limpar_aces_antigas(
+    fn normalizar_caminho_cwd(cwd: &Path) -> PathBuf {
+        std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+    }
+
+    enum LimpezaLogon<'a> {
+        Manter,
+        RemoverTodos,
+        RemoverExceto(&'a str),
+    }
+
+    fn limpar_aces_antigas_interno(
         dacl: *mut ACL,
         protegida: bool,
-        remover_logons: bool,
+        limpeza_logon: LimpezaLogon<'_>,
         sid_extra_remover: Option<&str>,
         pasta: &Path,
     ) -> Result<(), String> {
@@ -1343,17 +1797,30 @@ mod imp {
             let eh_herdada = (header.AceFlags & (INHERITED_ACE.0 as u8)) != 0;
 
             let mut deve_remover = !protegida && eh_herdada;
-            if !deve_remover && (remover_logons || extra_sid.is_some()) {
+            let quer_sid = !matches!(limpeza_logon, LimpezaLogon::Manter) || extra_sid.is_some();
+            if !deve_remover && quer_sid {
                 if let Some(sid) = extrair_sid_da_ace(ace_ptr, header) {
                     if let Some(ref extra) = extra_sid {
                         if unsafe { EqualSid(sid, extra.psid()) }.is_ok() {
                             deve_remover = true;
                         }
                     }
-                    if !deve_remover && remover_logons {
-                        if let Ok(texto) = sid_para_texto(sid) {
-                            if texto.starts_with("S-1-5-5-") {
-                                deve_remover = true;
+                    if !deve_remover {
+                        match limpeza_logon {
+                            LimpezaLogon::Manter => {}
+                            LimpezaLogon::RemoverTodos => {
+                                if let Ok(texto) = sid_para_texto(sid) {
+                                    if texto.starts_with("S-1-5-5-") {
+                                        deve_remover = true;
+                                    }
+                                }
+                            }
+                            LimpezaLogon::RemoverExceto(atual) => {
+                                if let Ok(texto) = sid_para_texto(sid) {
+                                    if texto.starts_with("S-1-5-5-") && texto != atual {
+                                        deve_remover = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1436,17 +1903,14 @@ mod imp {
         Ok(())
     }
 
-    fn aplicar_acls_em_pasta(
+    fn aplicar_explicit_entries_e_gravar(
         pasta: &Path,
+        old_dacl: *mut ACL,
+        protegida: bool,
         sids_texto: &[&str],
         permissoes: u32,
         heranca: ACE_FLAGS,
-        remover_logons: bool,
-        sid_extra_remover: Option<&str>,
     ) -> Result<(), String> {
-        let (_sd_guard, old_dacl, protegida) = ler_dacl_e_protecao(pasta)?;
-        limpar_aces_antigas(old_dacl, protegida, remover_logons, sid_extra_remover, pasta)?;
-
         let mut sids = Vec::with_capacity(sids_texto.len());
         for s in sids_texto {
             sids.push(converter_texto_para_sid(s)?);
@@ -1487,7 +1951,102 @@ mod imp {
         gravar_dacl(pasta, nova_dacl.cast_const(), protegida)
     }
 
+    fn aplicar_acls_em_pasta(
+        pasta: &Path,
+        sids_texto: &[&str],
+        permissoes: u32,
+        heranca: ACE_FLAGS,
+        remover_logons: bool,
+        sid_extra_remover: Option<&str>,
+    ) -> Result<(), String> {
+        let _trava = travar_dacl();
+        let (_sd_guard, old_dacl, protegida) = ler_dacl_e_protecao(pasta)?;
+        let limpeza = if remover_logons {
+            LimpezaLogon::RemoverTodos
+        } else {
+            LimpezaLogon::Manter
+        };
+        limpar_aces_antigas_interno(old_dacl, protegida, limpeza, sid_extra_remover, pasta)?;
+        aplicar_explicit_entries_e_gravar(
+            pasta,
+            old_dacl,
+            protegida,
+            sids_texto,
+            permissoes,
+            heranca,
+        )
+    }
+
+    fn limpar_aces_explicitas_em_pasta(
+        pasta: &Path,
+        sids_alvo: &[SidLocal],
+    ) -> Result<(), String> {
+        let _trava = travar_dacl();
+        let _guarda = abrir_diretorio_sem_reparse(pasta)?;
+        let (_sd_guard, old_dacl, protegida) = ler_dacl_e_protecao(pasta)?;
+        if old_dacl.is_null() {
+            return Ok(());
+        }
+
+        let mut size_info = ACL_SIZE_INFORMATION::default();
+        unsafe {
+            GetAclInformation(
+                old_dacl,
+                (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        }
+        .map_err(|e| format!("GetAclInformation falhou para '{}': {e}", pasta.display()))?;
+
+        let mut modificou = false;
+        for idx in (0..size_info.AceCount).rev() {
+            let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            unsafe { GetAce(old_dacl, idx, &mut ace_ptr) }
+                .map_err(|e| format!("GetAce({idx}) falhou para '{}': {e}", pasta.display()))?;
+            let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+            let eh_herdada = (header.AceFlags & (INHERITED_ACE.0 as u8)) != 0;
+            if eh_herdada {
+                continue;
+            }
+            if let Some(sid) = extrair_sid_da_ace(ace_ptr, header) {
+                let bate_alvo = sids_alvo
+                    .iter()
+                    .any(|alvo| unsafe { EqualSid(sid, alvo.psid()) }.is_ok())
+                    || sid_para_texto(sid).is_ok_and(|t| t.starts_with("S-1-5-5-"));
+                if bate_alvo {
+                    unsafe { DeleteAce(old_dacl, idx) }.map_err(|e| {
+                        format!("DeleteAce({idx}) falhou para '{}': {e}", pasta.display())
+                    })?;
+                    modificou = true;
+                }
+            }
+        }
+
+        if !modificou {
+            return Ok(());
+        }
+
+        if !protegida {
+            limpar_aces_antigas_interno(old_dacl, false, LimpezaLogon::Manter, None, pasta)?;
+        }
+
+        let mut nova_dacl: *mut ACL = std::ptr::null_mut();
+        let err = unsafe { SetEntriesInAclW(None, Some(old_dacl.cast_const()), &mut nova_dacl) };
+        if err != ERROR_SUCCESS || nova_dacl.is_null() {
+            return Err(format!(
+                "SetEntriesInAclW falhou ao limpar sobras em '{}': {:?}",
+                pasta.display(),
+                err
+            ));
+        }
+        let _acl_guard = LocalMemGuard(HLOCAL(nova_dacl.cast()));
+
+        gravar_dacl(pasta, nova_dacl.cast_const(), protegida)
+    }
+
     fn remover_sid_de_pasta_se_existir(pasta: &Path, sid_texto: &str) -> Result<(), String> {
+        let _trava = travar_dacl();
         match std::fs::symlink_metadata(pasta) {
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1501,7 +2060,13 @@ mod imp {
 
         let _guarda = abrir_diretorio_sem_reparse(pasta)?;
         let (_sd_guard, old_dacl, protegida) = ler_dacl_e_protecao(pasta)?;
-        limpar_aces_antigas(old_dacl, protegida, false, Some(sid_texto), pasta)?;
+        limpar_aces_antigas_interno(
+            old_dacl,
+            protegida,
+            LimpezaLogon::Manter,
+            Some(sid_texto),
+            pasta,
+        )?;
 
         let sid = converter_texto_para_sid(sid_texto)?;
         let entries = [EXPLICIT_ACCESS_W {
@@ -1614,6 +2179,7 @@ mod imp {
 
     #[cfg(test)]
     pub(super) fn dacl_contem_sid(pasta: &Path, sid_texto: &str) -> Result<bool, String> {
+        let _trava = travar_dacl();
         let (_sd_guard, dacl, _) = ler_dacl_e_protecao(pasta)?;
         if dacl.is_null() {
             return Ok(false);
@@ -1649,6 +2215,85 @@ mod imp {
         let rx = (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).0;
         aplicar_acls_em_pasta(pasta, &[sid_texto], rx, NO_INHERITANCE, false, None)
     }
+
+    #[cfg(test)]
+    pub(super) fn conceder_sid_herdavel_teste_na_dacl(
+        pasta: &Path,
+        sid_texto: &str,
+    ) -> Result<(), String> {
+        let modify = (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE).0;
+        let heranca_oici = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        aplicar_acls_em_pasta(pasta, &[sid_texto], modify, heranca_oici, false, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn derivar_sid_teste(nome: &str) -> Result<String, String> {
+        derivar_sid_texto_appcontainer(nome)
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspecionar_token_filho_teste(
+        proc: &ProcessoIsolado,
+        usuario_sid_texto: &str,
+    ) -> Result<(bool, Option<bool>, u32), String> {
+        let mut token_filho = HANDLE::default();
+        unsafe { OpenProcessToken(proc.processo, TOKEN_QUERY, &mut token_filho) }
+            .map_err(|e| format!("OpenProcessToken(filho) falhou: {e}"))?;
+        let token_guard = HandleSeguro(token_filho);
+
+        let usuario_sid = converter_texto_para_sid(usuario_sid_texto)?;
+        let user_buf = ler_token_info(token_guard.0, TokenUser)?;
+        let token_user = unsafe { &*(user_buf.as_ptr() as *const TOKEN_USER) };
+        let user_deny_only = unsafe { EqualSid(token_user.User.Sid, usuario_sid.psid()) }.is_ok()
+            && (token_user.User.Attributes & (SE_GROUP_USE_FOR_DENY_ONLY as u32)) != 0
+            && (token_user.User.Attributes & (SE_GROUP_ENABLED as u32)) == 0;
+
+        let grupos_buf = ler_token_info(token_guard.0, TokenGroups)?;
+        let grupos = unsafe { &*(grupos_buf.as_ptr() as *const TOKEN_GROUPS) };
+        let slice = unsafe {
+            std::slice::from_raw_parts(grupos.Groups.as_ptr(), grupos.GroupCount as usize)
+        };
+        let mut admins_buf = criar_sid_conhecido(WinBuiltinAdministratorsSid)?;
+        let admins_sid = PSID(admins_buf.as_mut_ptr().cast());
+        let admin_deny_only = slice
+            .iter()
+            .find(|g| unsafe { EqualSid(g.Sid, admins_sid) }.is_ok())
+            .map(|g| {
+                (g.Attributes & (SE_GROUP_USE_FOR_DENY_ONLY as u32)) != 0
+                    && (g.Attributes & (SE_GROUP_ENABLED as u32)) == 0
+            });
+
+        let il_buf = ler_token_info(token_guard.0, TokenIntegrityLevel)?;
+        let tml = unsafe { &*(il_buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+        let sub_count = unsafe { *GetSidSubAuthorityCount(tml.Label.Sid) };
+        let rid = unsafe { *GetSidSubAuthority(tml.Label.Sid, u32::from(sub_count - 1)) };
+
+        Ok((user_deny_only, admin_deny_only, rid))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pai_tem_admin_sid_teste() -> bool {
+        obter_info_token_atual().map(|i| i.tem_admin_sid).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn deve_recusar_por_elevacao_teste(
+        elevado: bool,
+        tem_admin: bool,
+        uac_full: bool,
+    ) -> bool {
+        let tipo = if uac_full {
+            TokenElevationTypeFull
+        } else {
+            windows::Win32::Security::TokenElevationTypeDefault
+        };
+        deve_recusar_por_elevacao(elevado, tem_admin, tipo)
+    }
+
+    #[cfg(test)]
+    pub(super) fn low_rid_teste() -> u32 {
+        SECURITY_MANDATORY_LOW_RID as u32
+    }
 }
 
 #[cfg(not(windows))]
@@ -1666,6 +2311,10 @@ mod imp {
         pub stdin: Option<tokio::fs::File>,
         pub stdout: Option<tokio::fs::File>,
         pub stderr: Option<tokio::fs::File>,
+    }
+
+    pub fn limpar_sobras(_pastas: &Pastas) -> Result<(), String> {
+        Err("isolamento AppContainer disponível apenas no Windows".into())
     }
 
     pub fn preparar(_pastas: &Pastas) -> Result<Isolamento, String> {
@@ -1686,6 +2335,10 @@ mod imp {
         }
 
         pub fn vagas_livres(&self) -> usize {
+            0
+        }
+
+        pub fn vagas_em_quarentena(&self) -> usize {
             0
         }
 
@@ -1757,7 +2410,7 @@ mod imp {
     }
 }
 
-pub use imp::{preparar, preparar_com_nomes, Isolamento, ProcessoIsolado, Vaga};
+pub use imp::{limpar_sobras, preparar, preparar_com_nomes, Isolamento, ProcessoIsolado, Vaga};
 
 #[cfg(test)]
 mod tests {
@@ -2457,6 +3110,234 @@ mod tests {
                 err.to_lowercase().contains("reparse"),
                 "erro esperado mencionando reparse point, veio: {err:?}"
             );
+        }
+
+        #[test]
+        fn ace_plantada_em_trabalho_e_processos_antigos_somem_no_preparar() {
+            let cenario = CenarioTeste::novo("sobras");
+            let sid_vaga0 = imp::derivar_sid_teste(&cenario.nomes[0]).unwrap();
+            let sid_logon_velho = "S-1-5-5-0-8888888";
+
+            // Planta ACE explícita herdável em trabalho/x (e herdada em trabalho/x/sub).
+            let pasta_x = cenario.pastas.trabalho.join("agencia").join("cliente_x");
+            let pasta_sub = pasta_x.join("sub");
+            std::fs::create_dir_all(&pasta_sub).unwrap();
+            imp::conceder_sid_herdavel_teste_na_dacl(&pasta_x, &sid_vaga0).unwrap();
+            imp::conceder_sid_teste_na_dacl(&pasta_x, sid_logon_velho).unwrap();
+            assert!(imp::dacl_contem_sid(&pasta_x, &sid_vaga0).unwrap());
+            assert!(imp::dacl_contem_sid(&pasta_sub, &sid_vaga0).unwrap());
+            assert!(imp::dacl_contem_sid(&pasta_x, sid_logon_velho).unwrap());
+
+            // Planta processos/ antigos, arquivo solto e junction (sem seguir o alvo).
+            let proc_antigo = cenario.pastas.processos.join("antigo_1").join("config");
+            std::fs::create_dir_all(&proc_antigo).unwrap();
+            std::fs::write(proc_antigo.join("resto.txt"), "velho").unwrap();
+            std::fs::write(cenario.pastas.processos.join("solto.txt"), "solto").unwrap();
+
+            let alvo_proc = cenario.raiz.join("alvo_proc_preservado");
+            std::fs::create_dir_all(&alvo_proc).unwrap();
+            let arquivo_preservado = alvo_proc.join("preservado.txt");
+            std::fs::write(&arquivo_preservado, "INTACTO").unwrap();
+            aplicar_junction_teste(&cenario.pastas.processos.join("link_antigo"), &alvo_proc);
+
+            let _iso = cenario.preparar();
+
+            assert!(
+                !imp::dacl_contem_sid(&pasta_x, &sid_vaga0).unwrap(),
+                "ACE da vaga plantada em trabalho/x deveria sumir no preparar"
+            );
+            assert!(
+                !imp::dacl_contem_sid(&pasta_sub, &sid_vaga0).unwrap(),
+                "ACE herdada em trabalho/x/sub deveria sumir no preparar"
+            );
+            assert!(
+                !imp::dacl_contem_sid(&pasta_x, sid_logon_velho).unwrap(),
+                "ACE S-1-5-5-* plantada em trabalho/x deveria sumir no preparar"
+            );
+            assert_eq!(
+                std::fs::read_dir(&cenario.pastas.processos)
+                    .unwrap()
+                    .count(),
+                0,
+                "processos/ antigos deveriam ser apagados no preparar"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&arquivo_preservado).unwrap(),
+                "INTACTO",
+                "junction em processos/ não deve ser seguida ao limpar"
+            );
+        }
+
+        #[test]
+        fn junction_plantada_em_trabalho_nao_eh_seguida_no_preparar() {
+            let cenario = CenarioTeste::novo("junc_trab");
+            let sid_vaga0 = imp::derivar_sid_teste(&cenario.nomes[0]).unwrap();
+
+            let alvo_fora = cenario.raiz.join("alvo_fora_trabalho");
+            std::fs::create_dir_all(&alvo_fora).unwrap();
+            imp::conceder_sid_teste_na_dacl(&alvo_fora, &sid_vaga0).unwrap();
+            assert!(imp::dacl_contem_sid(&alvo_fora, &sid_vaga0).unwrap());
+
+            let link_trabalho = cenario.pastas.trabalho.join("atalho_externo");
+            aplicar_junction_teste(&link_trabalho, &alvo_fora);
+
+            let _iso = cenario.preparar();
+
+            assert!(
+                imp::dacl_contem_sid(&alvo_fora, &sid_vaga0).unwrap(),
+                "junction plantada em trabalho não deve ser seguida pelo limpar_sobras/preparar"
+            );
+        }
+
+        #[test]
+        fn duas_concessoes_e_encerramentos_em_paralelo_no_mesmo_cwd_50_voltas() {
+            let cenario = CenarioTeste::novo("paralelo50");
+            let iso = cenario.preparar();
+
+            let proc_a = cenario.pastas.para_processo("proc_p_a").unwrap();
+            let proc_b = cenario.pastas.para_processo("proc_p_b").unwrap();
+            proc_a.criar().unwrap();
+            proc_b.criar().unwrap();
+
+            let cwd = cenario.pastas.trabalho.join("cwd_paralelo");
+            std::fs::create_dir_all(&cwd).unwrap();
+
+            for volta in 0..50 {
+                let mut v1 = iso.reservar().expect("reservar v1");
+                let mut v2 = iso.reservar().expect("reservar v2");
+                let sid1 = v1.sid_texto().to_string();
+                let sid2 = v2.sid_texto().to_string();
+
+                std::thread::scope(|s| {
+                    let h1 = s.spawn(|| v1.conceder(&proc_a, &cwd));
+                    let h2 = s.spawn(|| v2.conceder(&proc_b, &cwd));
+                    h1.join().unwrap().expect("v1.conceder");
+                    h2.join().unwrap().expect("v2.conceder");
+                });
+
+                assert!(
+                    imp::dacl_contem_sid(&cwd, &sid1).unwrap(),
+                    "volta {volta}: ACE de v1 perdida após concessões em paralelo"
+                );
+                assert!(
+                    imp::dacl_contem_sid(&cwd, &sid2).unwrap(),
+                    "volta {volta}: ACE de v2 perdida após concessões em paralelo"
+                );
+
+                std::thread::scope(|s| {
+                    let h1 = s.spawn(|| v1.encerrar());
+                    let h2 = s.spawn(|| v2.encerrar());
+                    h1.join().unwrap().expect("v1.encerrar");
+                    h2.join().unwrap().expect("v2.encerrar");
+                });
+
+                assert!(
+                    !imp::dacl_contem_sid(&cwd, &sid1).unwrap(),
+                    "volta {volta}: ACE de v1 ressuscitada/restante após encerrar em paralelo"
+                );
+                assert!(
+                    !imp::dacl_contem_sid(&cwd, &sid2).unwrap(),
+                    "volta {volta}: ACE de v2 ressuscitada/restante após encerrar em paralelo"
+                );
+                assert_eq!(iso.vagas_livres(), 6);
+            }
+        }
+
+        #[test]
+        fn falha_simulada_na_remocao_poe_vaga_em_quarentena_e_conceder_recusa_sobra() {
+            let cenario = CenarioTeste::novo("quarentena");
+            let iso = cenario.preparar();
+            assert_eq!(iso.vagas_livres(), 6);
+            assert_eq!(iso.vagas_em_quarentena(), 0);
+
+            let proc_a = cenario.pastas.para_processo("proc_q_a").unwrap();
+            let proc_b = cenario.pastas.para_processo("proc_q_b").unwrap();
+            proc_a.criar().unwrap();
+            proc_b.criar().unwrap();
+
+            let cwd = cenario.pastas.trabalho.join("cwd_quar");
+            std::fs::create_dir_all(&cwd).unwrap();
+
+            let mut v1 = iso.reservar().unwrap();
+            let sid1 = v1.sid_texto().to_string();
+            v1.conceder(&proc_a, &cwd).unwrap();
+            v1.simular_falha_remocao_ace_para_teste();
+
+            let err_enc = v1.encerrar().expect_err("encerrar com falha simulada deve errar");
+            assert!(err_enc.contains("falha simulada"), "erro: {err_enc:?}");
+            assert_eq!(iso.vagas_livres(), 5, "vaga com falha não pode voltar à fila");
+            assert_eq!(iso.vagas_em_quarentena(), 1, "vaga deve entrar em quarentena");
+            assert!(imp::dacl_contem_sid(&cwd, &sid1).unwrap());
+
+            // Outra vaga não pode conceder no mesmo cwd enquanto houver ACE residual de vaga fora de uso.
+            let mut v2 = iso.reservar().unwrap();
+            let err_conc = v2
+                .conceder(&proc_b, &cwd)
+                .expect_err("conceder deve recusar cwd com ACE residual de vaga fora de uso");
+            assert!(err_conc.contains("residual"), "erro: {err_conc:?}");
+
+            // Num cwd limpo com S-1-5-5-* antigo, conceder remove o logon antigo e mantém o atual.
+            let cwd_limpo = cenario.pastas.trabalho.join("cwd_logon_limpo");
+            std::fs::create_dir_all(&cwd_limpo).unwrap();
+            let logon_velho = "S-1-5-5-0-7777777";
+            imp::conceder_sid_teste_na_dacl(&cwd_limpo, logon_velho).unwrap();
+            v2.conceder(&proc_b, &cwd_limpo).unwrap();
+            assert!(!imp::dacl_contem_sid(&cwd_limpo, logon_velho).unwrap());
+            assert!(imp::dacl_contem_sid(&cwd_limpo, iso.logon_sid()).unwrap());
+            v2.encerrar().unwrap();
+
+            // Próximo preparar limpa a sobra em cwd e restaura todas as 6 vagas.
+            let iso2 = cenario.preparar();
+            assert_eq!(iso2.vagas_livres(), 6);
+            assert_eq!(iso2.vagas_em_quarentena(), 0);
+            assert!(!imp::dacl_contem_sid(&cwd, &sid1).unwrap());
+        }
+
+        #[tokio::test]
+        async fn filho_tem_usuario_admin_deny_only_e_integridade_baixa() {
+            assert!(imp::deve_recusar_por_elevacao_teste(true, true, true));
+            assert!(!imp::deve_recusar_por_elevacao_teste(true, true, false));
+            assert!(!imp::deve_recusar_por_elevacao_teste(false, true, false));
+            assert!(!imp::deve_recusar_por_elevacao_teste(false, false, false));
+
+            let cenario = CenarioTeste::novo("token_filho");
+            let iso = cenario.preparar();
+            let mut vaga = iso.reservar().unwrap();
+
+            let proc_pastas = cenario.pastas.para_processo("proc_tok").unwrap();
+            proc_pastas.criar().unwrap();
+            let cwd = cenario.pastas.trabalho.join("cwd_tok");
+            std::fs::create_dir_all(&cwd).unwrap();
+            vaga.conceder(&proc_pastas, &cwd).unwrap();
+
+            let cmd_exe = imp::diretorio_sistema().join("cmd.exe");
+            let env = env_para_processo(&proc_pastas);
+            let proc = vaga
+                .abrir(&cmd_exe, &["/d".into(), "/c".into(), "exit 0".into()], &cwd, &env)
+                .unwrap();
+
+            let (user_deny_only, admin_deny_only, rid) =
+                imp::inspecionar_token_filho_teste(&proc, iso.usuario_sid()).unwrap();
+            assert!(user_deny_only, "usuário deve estar deny-only no token do filho");
+            assert_eq!(
+                rid,
+                imp::low_rid_teste(),
+                "nível de integridade do filho deve ser baixo"
+            );
+            if imp::pai_tem_admin_sid_teste() {
+                assert_eq!(
+                    admin_deny_only,
+                    Some(true),
+                    "S-1-5-32-544 deve estar deny-only no token do filho"
+                );
+            } else if let Some(ok) = admin_deny_only {
+                assert!(ok, "se S-1-5-32-544 estiver presente no filho, deve ser deny-only");
+            }
+
+            let _ = proc.matar();
+            let _ = proc.esperar().await;
+            proc.fechar_job();
+            vaga.encerrar().unwrap();
         }
     }
 }
