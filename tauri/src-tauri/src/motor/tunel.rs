@@ -264,6 +264,7 @@ async fn conduzir_conexao(
         motor.pastas().clone(),
         std::sync::Arc::clone(motor.isolamento()),
         saida_tx.clone(),
+        url_ws.to_string(),
     );
     let mut contagem_rx = processos.observar_contagem();
 
@@ -457,6 +458,7 @@ fn construir_ola_de_estado(
         },
         max_processos: processos::MAX_PROCESSOS,
         plugins: processos.plugins_prontos(),
+        capacidades: vec![protocolo::CAPACIDADE_CWD.to_string()],
     }
 }
 
@@ -540,5 +542,41 @@ mod tests {
         assert!(url_do_tunel("   ").is_err());
         assert!(url_do_tunel("ftp://flow2.haxys.com.br").is_err());
         assert!(url_do_tunel("nao-e-url").is_err());
+    }
+
+    #[test]
+    fn construir_ola_de_estado_anuncia_cwd_v1() {
+        let base = std::env::temp_dir().join(format!("haxys_tunel_ola_{}", std::process::id()));
+        let pastas = crate::motor::pastas::Pastas::de_base(base);
+        let (tx, _rx) = mpsc::channel(4);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas,
+            std::sync::Arc::new(Err("teste".into())),
+            tx,
+            "wss://flow2.haxys.com.br/motor/tunel".into(),
+        );
+        let estado = crate::motor::EstadoDoMotorNoApp {
+            pareado: true,
+            computador_id: Some("cmp_1".into()),
+            conectado: true,
+            nome_do_computador: "PC".into(),
+            versao_do_app: "0.2.5".into(),
+            claude: EstadoDoClaude {
+                versao: Some("2.1.332".into()),
+                pronto: true,
+                baixando: false,
+                progresso: None,
+            },
+            processos: 0,
+            erro: None,
+        };
+
+        let ola = construir_ola_de_estado(&estado, &ger);
+        match ola {
+            MensagemDoComputador::Ola { capacidades, .. } => {
+                assert_eq!(capacidades, vec![protocolo::CAPACIDADE_CWD.to_string()]);
+            }
+            outro => panic!("esperava Ola, veio {outro:?}"),
+        }
     }
 }

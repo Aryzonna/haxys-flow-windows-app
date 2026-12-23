@@ -13,6 +13,16 @@ pub const CAMINHO_DO_TUNEL: &str = "/motor/tunel";
 pub const PROTOCOLO_DO_TUNEL: u32 = 1;
 /// Intervalo entre envios de `batida` para manter a presença viva.
 pub const BATIDA_DO_TUNEL_MS: u64 = 15_000;
+/// Tamanho máximo (bytes antes do base64) de cada pedaço no túnel.
+pub const PEDACO_DO_TUNEL_BYTES: usize = 512 * 1024;
+/// Capacidade anunciada no `ola` para transferência e inventário do `cwd`.
+pub const CAPACIDADE_CWD: &str = "cwd-v1";
+/// Tamanho máximo de arquivo aceito em operações do `cwd` (32 MiB).
+pub const LIMITE_ARQUIVO_CWD_BYTES: u64 = 32 * 1024 * 1024;
+/// Máximo de itens retornados em `lista-cwd`.
+pub const LIMITE_ITENS_CWD: usize = 2000;
+/// Prazo de inatividade para expirar montagens parciais de `arquivo-do-cwd` (30 s).
+pub const PRAZO_CWD_MS: u64 = 30_000;
 
 /// Sinal aceito pela mensagem `matar`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +31,25 @@ pub enum SinalDeMorte {
     Sigterm,
     #[serde(rename = "SIGKILL")]
     Sigkill,
+}
+
+/// Modo de gravação aceito pela mensagem `arquivo-do-cwd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModoArquivoDoCwd {
+    #[serde(rename = "anexo")]
+    Anexo,
+    #[serde(rename = "se-ausente")]
+    SeAusente,
+}
+
+/// Entrada inventariada do `cwd` retornada em `lista-cwd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemDoCwd {
+    pub caminho: String,
+    pub bytes: u64,
+    pub mtime_ms: u64,
+    pub sha256: String,
 }
 
 /// Mensagens recebidas do servidor/runner pelo túnel (`MensagemParaOComputador` no TS).
@@ -68,6 +97,31 @@ pub enum MensagemParaOComputador {
         processo_id: String,
         sinal: SinalDeMorte,
     },
+    #[serde(rename = "arquivo-do-cwd")]
+    ArquivoDoCwd {
+        processo_id: String,
+        pedido_id: String,
+        caminho: String,
+        modo: ModoArquivoDoCwd,
+        bytes: u64,
+        sha256: String,
+        parte: u32,
+        partes: u32,
+        base64: String,
+    },
+    #[serde(rename = "listar-cwd")]
+    ListarCwd {
+        processo_id: String,
+        pedido_id: String,
+    },
+    #[serde(rename = "ler-cwd")]
+    LerCwd {
+        processo_id: String,
+        pedido_id: String,
+        caminho: String,
+        bytes: u64,
+        sha256: String,
+    },
 }
 
 /// Motivo pelo qual o app recusou ou falhou ao abrir um processo (`MotivoDaFalhaNoComputador` no TS).
@@ -102,6 +156,8 @@ pub enum MensagemDoComputador {
         claude: EstadoDoClaudeNoOla,
         max_processos: u32,
         plugins: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capacidades: Vec<String>,
     },
     #[serde(rename = "batida")]
     Batida,
@@ -129,6 +185,32 @@ pub enum MensagemDoComputador {
         motivo: MotivoDaFalhaNoComputador,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detalhe: Option<String>,
+    },
+    #[serde(rename = "arquivo-do-cwd-ack")]
+    ArquivoDoCwdAck {
+        processo_id: String,
+        pedido_id: String,
+        gravado: bool,
+    },
+    #[serde(rename = "lista-cwd")]
+    ListaCwd {
+        processo_id: String,
+        pedido_id: String,
+        itens: Vec<ItemDoCwd>,
+    },
+    #[serde(rename = "pedaco-do-cwd")]
+    PedacoDoCwd {
+        processo_id: String,
+        pedido_id: String,
+        parte: u32,
+        partes: u32,
+        base64: String,
+    },
+    #[serde(rename = "erro-cwd")]
+    ErroCwd {
+        processo_id: String,
+        pedido_id: String,
+        erro: String,
     },
 }
 
@@ -284,6 +366,22 @@ mod tests {
                 },
                 max_processos: 3,
                 plugins: vec!["h1".into(), "h2".into()],
+                capacidades: vec![],
+            },
+        );
+
+        roundtrip_do(
+            r#"{"tipo":"ola","versaoDoApp":"0.2.5","nomeDoComputador":"PC-ESCRITORIO","claude":{"versao":"2.1.332","pronto":true},"maxProcessos":3,"plugins":["h1"],"capacidades":["cwd-v1"]}"#,
+            &MensagemDoComputador::Ola {
+                versao_do_app: "0.2.5".into(),
+                nome_do_computador: "PC-ESCRITORIO".into(),
+                claude: EstadoDoClaudeNoOla {
+                    versao: Some("2.1.332".into()),
+                    pronto: true,
+                },
+                max_processos: 3,
+                plugins: vec!["h1".into()],
+                capacidades: vec![CAPACIDADE_CWD.into()],
             },
         );
     }
@@ -381,6 +479,106 @@ mod tests {
                 processo_id: "proc_1".into(),
                 motivo: MotivoDaFalhaNoComputador::Erro,
                 detalhe: Some("spawn falhou".into()),
+            },
+        );
+    }
+
+    #[test]
+    fn para_computador_cwd() {
+        roundtrip_para(
+            r#"{"tipo":"arquivo-do-cwd","processoId":"proc_1","pedidoId":"ped_1","caminho":"anexos/foto.png","modo":"anexo","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","parte":0,"partes":1,"base64":"YWJj"}"#,
+            &MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_1".into(),
+                caminho: "anexos/foto.png".into(),
+                modo: ModoArquivoDoCwd::Anexo,
+                bytes: 3,
+                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+                parte: 0,
+                partes: 1,
+                base64: "YWJj".into(),
+            },
+        );
+        roundtrip_para(
+            r#"{"tipo":"arquivo-do-cwd","processoId":"proc_1","pedidoId":"ped_2","caminho":"src/a.txt","modo":"se-ausente","bytes":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","parte":0,"partes":1,"base64":""}"#,
+            &MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_2".into(),
+                caminho: "src/a.txt".into(),
+                modo: ModoArquivoDoCwd::SeAusente,
+                bytes: 0,
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                parte: 0,
+                partes: 1,
+                base64: "".into(),
+            },
+        );
+        roundtrip_para(
+            r#"{"tipo":"listar-cwd","processoId":"proc_1","pedidoId":"ped_3"}"#,
+            &MensagemParaOComputador::ListarCwd {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_3".into(),
+            },
+        );
+        roundtrip_para(
+            r#"{"tipo":"ler-cwd","processoId":"proc_1","pedidoId":"ped_4","caminho":"src/a.txt","bytes":12,"sha256":"abc"}"#,
+            &MensagemParaOComputador::LerCwd {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_4".into(),
+                caminho: "src/a.txt".into(),
+                bytes: 12,
+                sha256: "abc".into(),
+            },
+        );
+    }
+
+    #[test]
+    fn do_computador_cwd() {
+        roundtrip_do(
+            r#"{"tipo":"arquivo-do-cwd-ack","processoId":"proc_1","pedidoId":"ped_1","gravado":true}"#,
+            &MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_1".into(),
+                gravado: true,
+            },
+        );
+        roundtrip_do(
+            r#"{"tipo":"arquivo-do-cwd-ack","processoId":"proc_1","pedidoId":"ped_2","gravado":false}"#,
+            &MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_2".into(),
+                gravado: false,
+            },
+        );
+        roundtrip_do(
+            r#"{"tipo":"lista-cwd","processoId":"proc_1","pedidoId":"ped_3","itens":[{"caminho":"src/a.txt","bytes":12,"mtimeMs":1700000000123,"sha256":"abc"}]}"#,
+            &MensagemDoComputador::ListaCwd {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_3".into(),
+                itens: vec![ItemDoCwd {
+                    caminho: "src/a.txt".into(),
+                    bytes: 12,
+                    mtime_ms: 1_700_000_000_123,
+                    sha256: "abc".into(),
+                }],
+            },
+        );
+        roundtrip_do(
+            r#"{"tipo":"pedaco-do-cwd","processoId":"proc_1","pedidoId":"ped_4","parte":0,"partes":2,"base64":"YWJj"}"#,
+            &MensagemDoComputador::PedacoDoCwd {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_4".into(),
+                parte: 0,
+                partes: 2,
+                base64: "YWJj".into(),
+            },
+        );
+        roundtrip_do(
+            r#"{"tipo":"erro-cwd","processoId":"proc_1","pedidoId":"ped_5","erro":"hash divergente"}"#,
+            &MensagemDoComputador::ErroCwd {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_5".into(),
+                erro: "hash divergente".into(),
             },
         );
     }

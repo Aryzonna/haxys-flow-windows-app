@@ -5,20 +5,23 @@
 //! isolamento (`politica`) e encaminha `stdout`/`stderr`/`aberto`/`saiu`/`falha` pelo canal.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 
 use super::claude;
 use super::isolamento::{Isolamento, ProcessoIsolado};
-use super::pastas::{self, Pastas};
+use super::pastas::{self, CwdSeguro, Pastas};
 use super::politica::{self, Marcadores};
 use super::protocolo::{
-    MensagemDoComputador, MensagemParaOComputador, MotivoDaFalhaNoComputador, SinalDeMorte,
+    self, ItemDoCwd, MensagemDoComputador, MensagemParaOComputador, ModoArquivoDoCwd,
+    MotivoDaFalhaNoComputador, SinalDeMorte,
 };
 
 /// Limite máximo simultâneo de processos `claude.exe` abertos pelo túnel.
@@ -39,10 +42,60 @@ enum ComandoMorte {
     Kill,
 }
 
+struct PedidoArquivoCwd {
+    caminho: String,
+    modo: ModoArquivoDoCwd,
+    bytes: u64,
+    sha256: String,
+    parte: u32,
+    partes: u32,
+    base64: String,
+}
+
+struct EstadoTransferenciasProcesso {
+    cancelado: watch::Sender<bool>,
+    uploads: Mutex<HashMap<String, mpsc::UnboundedSender<PedidoArquivoCwd>>>,
+    tarefas: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl EstadoTransferenciasProcesso {
+    fn novo() -> Arc<Self> {
+        let (cancelado, _) = watch::channel(false);
+        Arc::new(Self {
+            cancelado,
+            uploads: Mutex::new(HashMap::new()),
+            tarefas: Mutex::new(Vec::new()),
+        })
+    }
+
+    async fn registrar_tarefa(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut guarda = self.tarefas.lock().await;
+        guarda.retain(|h| !h.is_finished());
+        guarda.push(handle);
+    }
+
+    async fn cancelar_e_aguardar(&self) {
+        let _ = self.cancelado.send(true);
+        {
+            let mut uploads = self.uploads.lock().await;
+            uploads.clear();
+        }
+        let handles = {
+            let mut tarefas = self.tarefas.lock().await;
+            std::mem::take(&mut *tarefas)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
 struct ProcessoAtivo {
     stdin_tx: mpsc::UnboundedSender<ItemDeStdin>,
     morte_tx: mpsc::UnboundedSender<ComandoMorte>,
     encerrado: Arc<Notify>,
+    cwd_seguro: Arc<CwdSeguro>,
+    transferencias: Arc<EstadoTransferenciasProcesso>,
 }
 
 struct EstadoInterno {
@@ -58,6 +111,8 @@ pub struct GerenciadorDeProcessos {
     pastas: Pastas,
     isolamento: Arc<Result<Isolamento, String>>,
     saida: mpsc::Sender<MensagemDoComputador>,
+    url_ws: String,
+    prazo_cwd: Duration,
     estado: Arc<Mutex<EstadoInterno>>,
     plugins: Arc<std::sync::Mutex<HashMap<String, PathBuf>>>,
     contagem_tx: watch::Sender<u32>,
@@ -69,6 +124,7 @@ impl GerenciadorDeProcessos {
         pastas: Pastas,
         isolamento: Arc<Result<Isolamento, String>>,
         saida: mpsc::Sender<MensagemDoComputador>,
+        url_ws: String,
     ) -> Self {
         let plugins_iniciais = escanear_plugins_prontos(&pastas.plugins);
         let (contagem_tx, _) = watch::channel(0);
@@ -77,6 +133,8 @@ impl GerenciadorDeProcessos {
             pastas,
             isolamento,
             saida,
+            url_ws,
+            prazo_cwd: Duration::from_millis(protocolo::PRAZO_CWD_MS),
             estado: Arc::new(Mutex::new(EstadoInterno {
                 ativos: HashMap::new(),
                 reservados: HashSet::new(),
@@ -163,6 +221,48 @@ impl GerenciadorDeProcessos {
             MensagemParaOComputador::Matar { processo_id, sinal } => {
                 self.tratar_matar(&processo_id, sinal).await;
             }
+            MensagemParaOComputador::ArquivoDoCwd {
+                processo_id,
+                pedido_id,
+                caminho,
+                modo,
+                bytes,
+                sha256,
+                parte,
+                partes,
+                base64,
+            } => {
+                self.tratar_arquivo_do_cwd(
+                    processo_id,
+                    pedido_id,
+                    PedidoArquivoCwd {
+                        caminho,
+                        modo,
+                        bytes,
+                        sha256,
+                        parte,
+                        partes,
+                        base64,
+                    },
+                )
+                .await;
+            }
+            MensagemParaOComputador::ListarCwd {
+                processo_id,
+                pedido_id,
+            } => {
+                self.tratar_listar_cwd(processo_id, pedido_id).await;
+            }
+            MensagemParaOComputador::LerCwd {
+                processo_id,
+                pedido_id,
+                caminho,
+                bytes,
+                sha256,
+            } => {
+                self.tratar_ler_cwd(processo_id, pedido_id, caminho, bytes, sha256)
+                    .await;
+            }
             MensagemParaOComputador::Bemvindo { .. } => {}
         }
     }
@@ -170,6 +270,7 @@ impl GerenciadorDeProcessos {
     /// Encerra imediatamente todos os processos ativos (ex.: quando o túnel WebSocket cai).
     pub async fn matar_todos(&self) {
         let mut encerramentos = Vec::new();
+        let mut transferencias = Vec::new();
 
         {
             let mut guarda = self.estado.lock().await;
@@ -179,7 +280,12 @@ impl GerenciadorDeProcessos {
                 let _ = proc_ativo.stdin_tx.send(ItemDeStdin::Fechar);
                 let _ = proc_ativo.morte_tx.send(ComandoMorte::Kill);
                 encerramentos.push(Arc::clone(&proc_ativo.encerrado));
+                transferencias.push(Arc::clone(&proc_ativo.transferencias));
             }
+        }
+
+        for t in transferencias {
+            t.cancelar_e_aguardar().await;
         }
 
         if encerramentos.is_empty() {
@@ -342,11 +448,21 @@ impl GerenciadorDeProcessos {
             }
         };
 
-        let args_conferidos = politica::conferir_args(args)
-            .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+        let plugins_snapshot = self
+            .plugins
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
 
-        let cwd_dir = pastas::juntar_seguro(&self.pastas.trabalho, cwd)
-            .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+        let contexto = preparar_contexto_abertura(
+            args,
+            env,
+            cwd,
+            config_dir,
+            &self.pastas,
+            &plugins_snapshot,
+            &self.url_ws,
+        )?;
 
         tokio::fs::create_dir_all(config_dir)
             .await
@@ -357,48 +473,9 @@ impl GerenciadorDeProcessos {
                 )
             })?;
 
-        tokio::fs::create_dir_all(&cwd_dir).await.map_err(|e| {
-            (
-                MotivoDaFalhaNoComputador::Erro,
-                format!("falha ao criar pasta de trabalho: {e}"),
-            )
-        })?;
-
-        let config_abs = garantir_absoluto(config_dir);
-        let cwd_abs = garantir_absoluto(&cwd_dir);
-        let plugins_snapshot = self
-            .plugins
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
-
-        let marcadores = Marcadores {
-            config: config_abs.clone(),
-            cwd: cwd_abs.clone(),
-            plugins: plugins_snapshot,
-        };
-
-        let mut args_finais = Vec::with_capacity(args_conferidos.len());
-        for arg in &args_conferidos {
-            let trocado = politica::trocar_marcadores(arg, &marcadores)
-                .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
-            args_finais.push(trocado);
-        }
-
-        let mut env_filtrado = BTreeMap::new();
-        for (chave, valor) in env {
-            if politica::chave_env_permitida(chave) {
-                let trocado = politica::trocar_marcadores(valor, &marcadores)
-                    .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
-                env_filtrado.insert(chave.clone(), trocado);
-            }
-        }
-
-        let env_final = politica::montar_env(&env_filtrado, &self.pastas, &config_abs);
-
         let exe = claude::caminho_do_claude(&self.pastas, versao_do_claude);
         let mut proc_isolado = isolamento
-            .abrir(&exe, &args_finais, &cwd_abs, &env_final)
+            .abrir(&exe, &contexto.args_finais, &contexto.cwd_abs, &contexto.env_final)
             .map_err(|e| {
                 (
                     MotivoDaFalhaNoComputador::Erro,
@@ -461,6 +538,9 @@ impl GerenciadorDeProcessos {
             true,
         );
 
+        let cwd_seguro = Arc::new(contexto.cwd_seguro);
+        let transferencias = EstadoTransferenciasProcesso::novo();
+
         {
             let mut guarda = self.estado.lock().await;
             guarda.reservados.remove(processo_id);
@@ -477,6 +557,8 @@ impl GerenciadorDeProcessos {
                     stdin_tx,
                     morte_tx,
                     encerrado: Arc::clone(&encerrado),
+                    cwd_seguro,
+                    transferencias,
                 },
             );
             let _ = self.contagem_tx.send(guarda.ativos.len() as u32);
@@ -487,13 +569,13 @@ impl GerenciadorDeProcessos {
             .send(MensagemDoComputador::Aberto {
                 processo_id: processo_id.to_string(),
                 pid,
-                config_dir: config_abs.to_string_lossy().into_owned(),
+                config_dir: contexto.config_abs.to_string_lossy().into_owned(),
             })
             .await;
 
         let gerenciador = self.clone();
         let id_proc = processo_id.to_string();
-        let config_limpar = config_abs;
+        let config_limpar = contexto.config_abs;
         tokio::spawn(async move {
             #[cfg(windows)]
             let _job = job;
@@ -541,14 +623,258 @@ impl GerenciadorDeProcessos {
     }
 
     async fn registrar_saida(&self, processo_id: &str) {
-        let mut guarda = self.estado.lock().await;
-        guarda.ativos.remove(processo_id);
-        guarda.filas_pendentes.remove(processo_id);
-        if guarda.encerrados_recentes.len() >= LIMITE_HISTORICO_ENCERRADOS {
-            guarda.encerrados_recentes.pop_front();
+        let ativo = {
+            let mut guarda = self.estado.lock().await;
+            let ativo = guarda.ativos.remove(processo_id);
+            guarda.filas_pendentes.remove(processo_id);
+            if guarda.encerrados_recentes.len() >= LIMITE_HISTORICO_ENCERRADOS {
+                guarda.encerrados_recentes.pop_front();
+            }
+            guarda.encerrados_recentes.push_back(processo_id.to_string());
+            let _ = self.contagem_tx.send(guarda.ativos.len() as u32);
+            ativo
+        };
+
+        if let Some(ativo) = ativo {
+            ativo.transferencias.cancelar_e_aguardar().await;
         }
-        guarda.encerrados_recentes.push_back(processo_id.to_string());
-        let _ = self.contagem_tx.send(guarda.ativos.len() as u32);
+    }
+
+    async fn obter_contexto_cwd(
+        &self,
+        processo_id: &str,
+    ) -> Option<(Arc<CwdSeguro>, Arc<EstadoTransferenciasProcesso>)> {
+        let guarda = self.estado.lock().await;
+        guarda
+            .ativos
+            .get(processo_id)
+            .map(|ativo| (Arc::clone(&ativo.cwd_seguro), Arc::clone(&ativo.transferencias)))
+    }
+
+    async fn enviar_erro_cwd(&self, processo_id: String, pedido_id: String, erro: String) {
+        let _ = self
+            .saida
+            .send(MensagemDoComputador::ErroCwd {
+                processo_id,
+                pedido_id,
+                erro,
+            })
+            .await;
+    }
+
+    async fn tratar_arquivo_do_cwd(
+        &self,
+        processo_id: String,
+        pedido_id: String,
+        pedido: PedidoArquivoCwd,
+    ) {
+        let Some((cwd_seguro, transferencias)) = self.obter_contexto_cwd(&processo_id).await else {
+            self.enviar_erro_cwd(processo_id, pedido_id, "processo não está ativo".into())
+                .await;
+            return;
+        };
+
+        if *transferencias.cancelado.borrow() {
+            self.enviar_erro_cwd(processo_id, pedido_id, "processo encerrado".into())
+                .await;
+            return;
+        }
+
+        let mut uploads = transferencias.uploads.lock().await;
+        if let Some(tx) = uploads.get(&pedido_id) {
+            if pedido.parte == 0 {
+                uploads.remove(&pedido_id);
+                drop(uploads);
+                self.enviar_erro_cwd(
+                    processo_id,
+                    pedido_id,
+                    "pedidoId duplicado já em andamento".into(),
+                )
+                .await;
+                return;
+            }
+            let enviado = tx.send(pedido);
+            drop(uploads);
+            if enviado.is_err() {
+                self.enviar_erro_cwd(
+                    processo_id,
+                    pedido_id,
+                    "transferência já encerrada".into(),
+                )
+                .await;
+            }
+            return;
+        }
+
+        if pedido.parte != 0 {
+            drop(uploads);
+            self.enviar_erro_cwd(
+                processo_id,
+                pedido_id,
+                format!("parte {} recebida fora de ordem", pedido.parte),
+            )
+            .await;
+            return;
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        uploads.insert(pedido_id.clone(), tx);
+        drop(uploads);
+
+        let transferencias_clone = Arc::clone(&transferencias);
+        let saida = self.saida.clone();
+        let prazo = self.prazo_cwd;
+        let handle = tokio::spawn(executar_upload_cwd(
+            processo_id,
+            pedido_id,
+            pedido,
+            rx,
+            cwd_seguro,
+            transferencias_clone,
+            saida,
+            prazo,
+        ));
+        transferencias.registrar_tarefa(handle).await;
+    }
+
+    async fn tratar_listar_cwd(&self, processo_id: String, pedido_id: String) {
+        let Some((cwd_seguro, transferencias)) = self.obter_contexto_cwd(&processo_id).await else {
+            self.enviar_erro_cwd(processo_id, pedido_id, "processo não está ativo".into())
+                .await;
+            return;
+        };
+
+        if *transferencias.cancelado.borrow() {
+            self.enviar_erro_cwd(processo_id, pedido_id, "processo encerrado".into())
+                .await;
+            return;
+        }
+
+        let cancelar_rx = transferencias.cancelado.subscribe();
+        let transferencias_clone = Arc::clone(&transferencias);
+        let saida = self.saida.clone();
+        let handle = tokio::spawn(async move {
+            let resultado = tokio::task::spawn_blocking(move || {
+                listar_cwd_sincrono(&cwd_seguro, &cancelar_rx)
+            })
+            .await;
+
+            if *transferencias_clone.cancelado.borrow() {
+                return;
+            }
+
+            let msg = match resultado {
+                Ok(Ok(itens)) => MensagemDoComputador::ListaCwd {
+                    processo_id,
+                    pedido_id,
+                    itens,
+                },
+                Ok(Err(erro)) => MensagemDoComputador::ErroCwd {
+                    processo_id,
+                    pedido_id,
+                    erro,
+                },
+                Err(e) => MensagemDoComputador::ErroCwd {
+                    processo_id,
+                    pedido_id,
+                    erro: format!("falha interna ao listar cwd: {e}"),
+                },
+            };
+            let _ = saida.send(msg).await;
+        });
+        transferencias.registrar_tarefa(handle).await;
+    }
+
+    async fn tratar_ler_cwd(
+        &self,
+        processo_id: String,
+        pedido_id: String,
+        caminho: String,
+        bytes: u64,
+        sha256: String,
+    ) {
+        let Some((cwd_seguro, transferencias)) = self.obter_contexto_cwd(&processo_id).await else {
+            self.enviar_erro_cwd(processo_id, pedido_id, "processo não está ativo".into())
+                .await;
+            return;
+        };
+
+        if *transferencias.cancelado.borrow() {
+            self.enviar_erro_cwd(processo_id, pedido_id, "processo encerrado".into())
+                .await;
+            return;
+        }
+
+        let cancelar_rx = transferencias.cancelado.subscribe();
+        let transferencias_clone = Arc::clone(&transferencias);
+        let saida = self.saida.clone();
+        let handle = tokio::spawn(async move {
+            let resultado = tokio::task::spawn_blocking(move || {
+                ler_cwd_sincrono(&cwd_seguro, &caminho, bytes, &sha256)
+            })
+            .await;
+
+            if *transferencias_clone.cancelado.borrow() {
+                return;
+            }
+
+            match resultado {
+                Ok(Ok(conteudo)) => {
+                    if conteudo.is_empty() {
+                        let _ = saida
+                            .send(MensagemDoComputador::PedacoDoCwd {
+                                processo_id,
+                                pedido_id,
+                                parte: 0,
+                                partes: 1,
+                                base64: String::new(),
+                            })
+                            .await;
+                        return;
+                    }
+
+                    let partes = conteudo.len().div_ceil(protocolo::PEDACO_DO_TUNEL_BYTES) as u32;
+                    for (idx, fatia) in conteudo.chunks(protocolo::PEDACO_DO_TUNEL_BYTES).enumerate()
+                    {
+                        if *cancelar_rx.borrow() {
+                            break;
+                        }
+                        if saida
+                            .send(MensagemDoComputador::PedacoDoCwd {
+                                processo_id: processo_id.clone(),
+                                pedido_id: pedido_id.clone(),
+                                parte: idx as u32,
+                                partes,
+                                base64: STANDARD.encode(fatia),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(erro)) => {
+                    let _ = saida
+                        .send(MensagemDoComputador::ErroCwd {
+                            processo_id,
+                            pedido_id,
+                            erro,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    let _ = saida
+                        .send(MensagemDoComputador::ErroCwd {
+                            processo_id,
+                            pedido_id,
+                            erro: format!("falha interna ao ler cwd: {e}"),
+                        })
+                        .await;
+                }
+            }
+        });
+        transferencias.registrar_tarefa(handle).await;
     }
 
     async fn enfileirar_stdin(&self, processo_id: &str, item: ItemDeStdin) {
@@ -818,6 +1144,724 @@ fn garantir_absoluto(caminho: &Path) -> PathBuf {
         .unwrap_or_else(|_| caminho.to_path_buf())
 }
 
+struct ContextoAbertura {
+    cwd_seguro: CwdSeguro,
+    cwd_abs: PathBuf,
+    config_abs: PathBuf,
+    args_finais: Vec<String>,
+    env_final: BTreeMap<String, String>,
+}
+
+fn preparar_contexto_abertura(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &str,
+    config_dir: &Path,
+    pastas: &Pastas,
+    plugins_snapshot: &HashMap<String, PathBuf>,
+    url_ws: &str,
+) -> Result<ContextoAbertura, (MotivoDaFalhaNoComputador, String)> {
+    let args_conferidos = politica::conferir_args(args)
+        .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+
+    let cwd_seguro = CwdSeguro::abrir(&pastas.trabalho, cwd)
+        .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+
+    let config_abs = garantir_absoluto(config_dir);
+    let cwd_abs = garantir_absoluto(cwd_seguro.raiz());
+
+    let marcadores = Marcadores {
+        config: config_abs.clone(),
+        cwd: cwd_abs.clone(),
+        plugins: plugins_snapshot.clone(),
+    };
+
+    let mut args_finais = Vec::with_capacity(args_conferidos.len());
+    for arg in &args_conferidos {
+        let trocado = politica::trocar_marcadores(arg, &marcadores)
+            .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+        args_finais.push(trocado);
+    }
+
+    let mut env_filtrado = BTreeMap::new();
+    for (chave, valor) in env {
+        if politica::chave_env_permitida(chave) {
+            let trocado = politica::trocar_marcadores(valor, &marcadores)
+                .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+            env_filtrado.insert(chave.clone(), trocado);
+        }
+    }
+
+    politica::validar_env_do_portao(&env_filtrado, url_ws)
+        .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+
+    let env_final = politica::montar_env(&env_filtrado, pastas, &config_abs);
+
+    Ok(ContextoAbertura {
+        cwd_seguro,
+        cwd_abs,
+        config_abs,
+        args_finais,
+        env_final,
+    })
+}
+
+fn sha256_valido(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn formatar_sha256(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn sha256_hex_de_bytes(dados: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(dados);
+    formatar_sha256(hasher.finalize().as_slice())
+}
+
+fn decodificar_pedaco_cwd(base64_str: &str) -> Result<Vec<u8>, String> {
+    let max_b64 = protocolo::PEDACO_DO_TUNEL_BYTES.div_ceil(3) * 4;
+    if base64_str.len() > max_b64 {
+        return Err("pedaço base64 excede o limite de 512 KiB".into());
+    }
+    let bytes = STANDARD
+        .decode(base64_str.as_bytes())
+        .map_err(|e| format!("base64 inválido: {e}"))?;
+    if bytes.len() > protocolo::PEDACO_DO_TUNEL_BYTES {
+        return Err("pedaço decodificado excede o limite de 512 KiB".into());
+    }
+    Ok(bytes)
+}
+
+async fn finalizar_erro_upload(
+    processo_id: String,
+    pedido_id: String,
+    erro: String,
+    transferencias: &EstadoTransferenciasProcesso,
+    saida: &mpsc::Sender<MensagemDoComputador>,
+) {
+    {
+        let mut uploads = transferencias.uploads.lock().await;
+        uploads.remove(&pedido_id);
+    }
+    if !*transferencias.cancelado.borrow() {
+        let _ = saida
+            .send(MensagemDoComputador::ErroCwd {
+                processo_id,
+                pedido_id,
+                erro,
+            })
+            .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn executar_upload_cwd(
+    processo_id: String,
+    pedido_id: String,
+    inicial: PedidoArquivoCwd,
+    mut rx: mpsc::UnboundedReceiver<PedidoArquivoCwd>,
+    cwd_seguro: Arc<CwdSeguro>,
+    transferencias: Arc<EstadoTransferenciasProcesso>,
+    saida: mpsc::Sender<MensagemDoComputador>,
+    prazo: Duration,
+) {
+    if inicial.partes == 0 || inicial.parte != 0 {
+        finalizar_erro_upload(
+            processo_id,
+            pedido_id,
+            "contagem de partes ou parte inicial inválida".into(),
+            &transferencias,
+            &saida,
+        )
+        .await;
+        return;
+    }
+    if inicial.bytes > protocolo::LIMITE_ARQUIVO_CWD_BYTES {
+        finalizar_erro_upload(
+            processo_id,
+            pedido_id,
+            "arquivo excede o limite de 32 MiB".into(),
+            &transferencias,
+            &saida,
+        )
+        .await;
+        return;
+    }
+    if !sha256_valido(&inicial.sha256) {
+        finalizar_erro_upload(
+            processo_id,
+            pedido_id,
+            "hash sha256 inválido".into(),
+            &transferencias,
+            &saida,
+        )
+        .await;
+        return;
+    }
+    if inicial.modo == ModoArquivoDoCwd::Anexo && !inicial.caminho.starts_with("anexos/") {
+        finalizar_erro_upload(
+            processo_id,
+            pedido_id,
+            "modo anexo permitido apenas sob anexos/".into(),
+            &transferencias,
+            &saida,
+        )
+        .await;
+        return;
+    }
+
+    let bytes_iniciais = match decodificar_pedaco_cwd(&inicial.base64) {
+        Ok(b) => b,
+        Err(e) => {
+            finalizar_erro_upload(processo_id, pedido_id, e, &transferencias, &saida).await;
+            return;
+        }
+    };
+    if bytes_iniciais.len() as u64 > inicial.bytes {
+        finalizar_erro_upload(
+            processo_id,
+            pedido_id,
+            "quantidade de bytes excede o tamanho declarado".into(),
+            &transferencias,
+            &saida,
+        )
+        .await;
+        return;
+    }
+
+    let destino = match cwd_seguro.proteger(&inicial.caminho, true) {
+        Ok(d) => d,
+        Err(e) => {
+            finalizar_erro_upload(processo_id, pedido_id, e, &transferencias, &saida).await;
+            return;
+        }
+    };
+
+    let mut gravacao = match destino.iniciar_gravacao() {
+        Ok(g) => g,
+        Err(e) => {
+            finalizar_erro_upload(processo_id, pedido_id, e, &transferencias, &saida).await;
+            return;
+        }
+    };
+
+    if let Err(e) = gravacao
+        .arquivo_mut()
+        .and_then(|f| f.write_all(&bytes_iniciais).map_err(|err| err.to_string()))
+    {
+        drop(gravacao);
+        finalizar_erro_upload(processo_id, pedido_id, e, &transferencias, &saida).await;
+        return;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes_iniciais);
+    let mut bytes_recebidos = bytes_iniciais.len() as u64;
+    let mut proxima_parte = 1u32;
+
+    if proxima_parte < inicial.partes {
+        let mut cancelar_rx = transferencias.cancelado.subscribe();
+        let prazo_sleep = tokio::time::sleep(prazo);
+        tokio::pin!(prazo_sleep);
+
+        while proxima_parte < inicial.partes {
+            tokio::select! {
+                _ = cancelar_rx.changed(), if *cancelar_rx.borrow() => {
+                    drop(gravacao);
+                    let mut uploads = transferencias.uploads.lock().await;
+                    uploads.remove(&pedido_id);
+                    return;
+                }
+                _ = &mut prazo_sleep => {
+                    drop(gravacao);
+                    finalizar_erro_upload(
+                        processo_id,
+                        pedido_id,
+                        "tempo esgotado aguardando próxima parte do arquivo".into(),
+                        &transferencias,
+                        &saida,
+                    )
+                    .await;
+                    return;
+                }
+                maybe = rx.recv() => {
+                    let Some(parte) = maybe else {
+                        drop(gravacao);
+                        let mut uploads = transferencias.uploads.lock().await;
+                        uploads.remove(&pedido_id);
+                        return;
+                    };
+
+                    if parte.parte != proxima_parte {
+                        drop(gravacao);
+                        finalizar_erro_upload(
+                            processo_id,
+                            pedido_id,
+                            format!("parte fora de ordem (esperada {proxima_parte}, recebida {})", parte.parte),
+                            &transferencias,
+                            &saida,
+                        )
+                        .await;
+                        return;
+                    }
+
+                    if parte.partes != inicial.partes
+                        || parte.caminho != inicial.caminho
+                        || parte.modo != inicial.modo
+                        || parte.bytes != inicial.bytes
+                        || !parte.sha256.eq_ignore_ascii_case(&inicial.sha256)
+                    {
+                        drop(gravacao);
+                        finalizar_erro_upload(
+                            processo_id,
+                            pedido_id,
+                            "metadados alterados entre partes do mesmo pedidoId".into(),
+                            &transferencias,
+                            &saida,
+                        )
+                        .await;
+                        return;
+                    }
+
+                    let decodificado = match decodificar_pedaco_cwd(&parte.base64) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            drop(gravacao);
+                            finalizar_erro_upload(processo_id, pedido_id, e, &transferencias, &saida).await;
+                            return;
+                        }
+                    };
+
+                    let novo_total = bytes_recebidos.saturating_add(decodificado.len() as u64);
+                    if novo_total > inicial.bytes || novo_total > protocolo::LIMITE_ARQUIVO_CWD_BYTES {
+                        drop(gravacao);
+                        finalizar_erro_upload(
+                            processo_id,
+                            pedido_id,
+                            "quantidade de bytes excede o tamanho declarado".into(),
+                            &transferencias,
+                            &saida,
+                        )
+                        .await;
+                        return;
+                    }
+
+                    if let Err(e) = gravacao
+                        .arquivo_mut()
+                        .and_then(|f| f.write_all(&decodificado).map_err(|err| err.to_string()))
+                    {
+                        drop(gravacao);
+                        finalizar_erro_upload(processo_id, pedido_id, e, &transferencias, &saida).await;
+                        return;
+                    }
+
+                    hasher.update(&decodificado);
+                    bytes_recebidos = novo_total;
+                    proxima_parte += 1;
+                    if proxima_parte < inicial.partes {
+                        prazo_sleep.as_mut().reset(tokio::time::Instant::now() + prazo);
+                    }
+                }
+            }
+        }
+    }
+
+    if *transferencias.cancelado.borrow() {
+        drop(gravacao);
+        let mut uploads = transferencias.uploads.lock().await;
+        uploads.remove(&pedido_id);
+        return;
+    }
+
+    if bytes_recebidos != inicial.bytes {
+        drop(gravacao);
+        finalizar_erro_upload(
+            processo_id,
+            pedido_id,
+            format!(
+                "tamanho final divergente (esperado {}, recebido {bytes_recebidos})",
+                inicial.bytes
+            ),
+            &transferencias,
+            &saida,
+        )
+        .await;
+        return;
+    }
+
+    let hash_calculado = formatar_sha256(hasher.finalize().as_slice());
+    if !hash_calculado.eq_ignore_ascii_case(&inicial.sha256) {
+        drop(gravacao);
+        finalizar_erro_upload(
+            processo_id,
+            pedido_id,
+            "hash SHA-256 não confere".into(),
+            &transferencias,
+            &saida,
+        )
+        .await;
+        return;
+    }
+
+    let gravado = match inicial.modo {
+        ModoArquivoDoCwd::SeAusente => match std::fs::symlink_metadata(destino.caminho()) {
+            Ok(_) => {
+                if let Err(e) = destino.abrir_leitura() {
+                    drop(gravacao);
+                    finalizar_erro_upload(processo_id, pedido_id, e, &transferencias, &saida).await;
+                    return;
+                }
+                drop(gravacao);
+                false
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if let Err(err_c) = gravacao.concluir() {
+                    finalizar_erro_upload(processo_id, pedido_id, err_c, &transferencias, &saida)
+                        .await;
+                    return;
+                }
+                true
+            }
+            Err(e) => {
+                drop(gravacao);
+                finalizar_erro_upload(
+                    processo_id,
+                    pedido_id,
+                    format!("falha ao inspecionar destino '{}': {e}", destino.caminho().display()),
+                    &transferencias,
+                    &saida,
+                )
+                .await;
+                return;
+            }
+        },
+        ModoArquivoDoCwd::Anexo => {
+            if let Err(err_c) = gravacao.concluir() {
+                finalizar_erro_upload(processo_id, pedido_id, err_c, &transferencias, &saida)
+                    .await;
+                return;
+            }
+            true
+        }
+    };
+
+    {
+        let mut uploads = transferencias.uploads.lock().await;
+        uploads.remove(&pedido_id);
+    }
+
+    if !*transferencias.cancelado.borrow() {
+        let _ = saida
+            .send(MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id,
+                pedido_id,
+                gravado,
+            })
+            .await;
+    }
+}
+
+#[cfg(windows)]
+mod cwd_fs {
+    use std::fs::{File, Metadata, OpenOptions};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+
+    pub fn metadata_ignorada_ou_reparse(meta: &Metadata) -> bool {
+        let attrs = meta.file_attributes();
+        (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+            != 0
+    }
+
+    pub fn abrir_diretorio_sem_reparse(caminho: &Path) -> Result<File, String> {
+        let dir = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(caminho)
+            .map_err(|e| format!("falha ao abrir diretório '{}': {e}", caminho.display()))?;
+        let meta = dir
+            .metadata()
+            .map_err(|e| format!("falha ao inspecionar diretório '{}': {e}", caminho.display()))?;
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err("reparse point recusado".into());
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 || !meta.is_dir() {
+            return Err("entrada não é diretório".into());
+        }
+        if (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 {
+            return Err("diretório oculto ou de sistema recusado".into());
+        }
+        Ok(dir)
+    }
+}
+
+#[cfg(not(windows))]
+mod cwd_fs {
+    use std::fs::{File, Metadata};
+    use std::path::Path;
+
+    pub fn metadata_ignorada_ou_reparse(meta: &Metadata) -> bool {
+        meta.file_type().is_symlink()
+    }
+
+    pub fn abrir_diretorio_sem_reparse(caminho: &Path) -> Result<File, String> {
+        let meta = std::fs::symlink_metadata(caminho)
+            .map_err(|e| format!("falha ao inspecionar diretório '{}': {e}", caminho.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err("diretório inválido ou symlink".into());
+        }
+        File::open(caminho)
+            .map_err(|e| format!("falha ao abrir diretório '{}': {e}", caminho.display()))
+    }
+}
+
+fn validar_caminho_inventariavel(caminho: &str) -> Result<(), String> {
+    let mut segmentos = caminho.split('/');
+    let Some(primeiro) = segmentos.next() else {
+        return Err("caminho vazio".into());
+    };
+    if primeiro.eq_ignore_ascii_case("anexos") {
+        return Err("caminho em anexos/ não é inventariável".into());
+    }
+    if caminho.split('/').any(|seg| seg.starts_with('.')) {
+        return Err("caminho oculto por ponto não é inventariável".into());
+    }
+    Ok(())
+}
+
+fn verificar_ancestrais_nao_ocultos(raiz: &Path, caminho: &str) -> Result<(), String> {
+    let mut atual = raiz.to_path_buf();
+    let segmentos: Vec<&str> = caminho.split('/').collect();
+    if segmentos.len() > 1 {
+        for dir in &segmentos[..segmentos.len() - 1] {
+            atual.push(dir);
+            let meta = std::fs::symlink_metadata(&atual).map_err(|e| {
+                format!("falha ao inspecionar diretório '{}': {e}", atual.display())
+            })?;
+            if cwd_fs::metadata_ignorada_ou_reparse(&meta) {
+                return Err("diretório ancestral oculto, de sistema ou reparse".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn listar_cwd_sincrono(
+    cwd_seguro: &CwdSeguro,
+    cancelar_rx: &watch::Receiver<bool>,
+) -> Result<Vec<ItemDoCwd>, String> {
+    let mut itens = Vec::new();
+    let mut pilha: Vec<(PathBuf, String)> = vec![(cwd_seguro.raiz().to_path_buf(), String::new())];
+    let mut buf = vec![0u8; 64 * 1024];
+
+    while let Some((dir_path, rel_prefix)) = pilha.pop() {
+        if *cancelar_rx.borrow() {
+            return Err("operação cancelada".into());
+        }
+
+        let _guarda_dir = match cwd_fs::abrir_diretorio_sem_reparse(&dir_path) {
+            Ok(g) => g,
+            Err(_) if !rel_prefix.is_empty() => continue,
+            Err(e) => return Err(e),
+        };
+
+        let entradas = match std::fs::read_dir(&dir_path) {
+            Ok(e) => e,
+            Err(_) if !rel_prefix.is_empty() => continue,
+            Err(e) => return Err(format!("falha ao listar '{}': {e}", dir_path.display())),
+        };
+
+        for entrada in entradas.flatten() {
+            if *cancelar_rx.borrow() {
+                return Err("operação cancelada".into());
+            }
+
+            let nome_os = entrada.file_name();
+            let Some(nome) = nome_os.to_str() else {
+                continue;
+            };
+            if nome.starts_with('.') {
+                continue;
+            }
+            if rel_prefix.is_empty() && nome.eq_ignore_ascii_case("anexos") {
+                continue;
+            }
+
+            let relativo = if rel_prefix.is_empty() {
+                nome.to_string()
+            } else {
+                format!("{rel_prefix}/{nome}")
+            };
+            let caminho_entrada = entrada.path();
+
+            let Ok(meta) = std::fs::symlink_metadata(&caminho_entrada) else {
+                continue;
+            };
+            if cwd_fs::metadata_ignorada_ou_reparse(&meta) {
+                continue;
+            }
+
+            if meta.is_dir() {
+                pilha.push((caminho_entrada, relativo));
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > protocolo::LIMITE_ARQUIVO_CWD_BYTES {
+                continue;
+            }
+
+            let Ok(protegido) = cwd_seguro.proteger(&relativo, false) else {
+                continue;
+            };
+            let Ok(mut arquivo) = protegido.abrir_leitura() else {
+                continue;
+            };
+            let Ok(meta_handle) = arquivo.metadata() else {
+                continue;
+            };
+            if cwd_fs::metadata_ignorada_ou_reparse(&meta_handle) {
+                continue;
+            }
+            let tamanho_esperado = meta_handle.len();
+            if tamanho_esperado > protocolo::LIMITE_ARQUIVO_CWD_BYTES {
+                continue;
+            }
+
+            if itens.len() >= protocolo::LIMITE_ITENS_CWD {
+                return Err(format!(
+                    "limite de {} itens no cwd excedido",
+                    protocolo::LIMITE_ITENS_CWD
+                ));
+            }
+
+            let mut hasher = Sha256::new();
+            let mut total_lido: u64 = 0;
+            let mut erro_leitura = false;
+            loop {
+                if *cancelar_rx.borrow() {
+                    return Err("operação cancelada".into());
+                }
+                match arquivo.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total_lido = total_lido.saturating_add(n as u64);
+                        if total_lido > protocolo::LIMITE_ARQUIVO_CWD_BYTES {
+                            erro_leitura = true;
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Err(_) => {
+                        erro_leitura = true;
+                        break;
+                    }
+                }
+            }
+
+            if erro_leitura || total_lido != tamanho_esperado {
+                continue;
+            }
+
+            let mtime_ms = meta_handle
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            itens.push(ItemDoCwd {
+                caminho: relativo,
+                bytes: total_lido,
+                mtime_ms,
+                sha256: formatar_sha256(hasher.finalize().as_slice()),
+            });
+        }
+    }
+
+    itens.sort_by(|a, b| a.caminho.cmp(&b.caminho));
+    Ok(itens)
+}
+
+fn ler_cwd_sincrono(
+    cwd_seguro: &CwdSeguro,
+    caminho: &str,
+    bytes: u64,
+    sha256: &str,
+) -> Result<Vec<u8>, String> {
+    if bytes > protocolo::LIMITE_ARQUIVO_CWD_BYTES {
+        return Err("arquivo excede o limite de 32 MiB".into());
+    }
+    if !sha256_valido(sha256) {
+        return Err("hash sha256 esperado inválido".into());
+    }
+    validar_caminho_inventariavel(caminho)?;
+
+    let protegido = cwd_seguro.proteger(caminho, false)?;
+    verificar_ancestrais_nao_ocultos(cwd_seguro.raiz(), caminho)?;
+
+    let mut arquivo = protegido.abrir_leitura()?;
+    let meta_antes = arquivo
+        .metadata()
+        .map_err(|e| format!("falha ao obter metadados de '{caminho}': {e}"))?;
+    if cwd_fs::metadata_ignorada_ou_reparse(&meta_antes) {
+        return Err("arquivo oculto, de sistema ou reparse não é inventariável".into());
+    }
+    if meta_antes.len() != bytes {
+        return Err(format!(
+            "tamanho do arquivo divergente (esperado {bytes}, atual {})",
+            meta_antes.len()
+        ));
+    }
+
+    let mut conteudo = Vec::with_capacity(bytes as usize);
+    arquivo
+        .by_ref()
+        .take(bytes.saturating_add(1))
+        .read_to_end(&mut conteudo)
+        .map_err(|e| format!("falha ao ler '{caminho}': {e}"))?;
+
+    if conteudo.len() as u64 != bytes {
+        return Err("arquivo alterado durante a leitura".into());
+    }
+
+    let meta_depois = arquivo
+        .metadata()
+        .map_err(|e| format!("falha ao rever metadados de '{caminho}': {e}"))?;
+    if meta_depois.len() != bytes
+        || meta_depois.modified().ok() != meta_antes.modified().ok()
+    {
+        return Err("arquivo alterado durante a leitura".into());
+    }
+
+    let hash_atual = sha256_hex_de_bytes(&conteudo);
+    if !hash_atual.eq_ignore_ascii_case(sha256) {
+        return Err("hash SHA-256 do arquivo não confere".into());
+    }
+
+    Ok(conteudo)
+}
+
 #[cfg(windows)]
 struct JobObject(windows::Win32::Foundation::HANDLE);
 
@@ -899,6 +1943,7 @@ mod tests {
             pastas.clone(),
             Arc::new(Err("isolamento não preparado no teste".into())),
             tx,
+            "wss://flow.example/motor/tunel".into(),
         );
 
         ger.tratar(MensagemParaOComputador::Arquivo {
@@ -991,6 +2036,7 @@ mod tests {
             pastas.clone(),
             Arc::new(Err("AppContainer bloqueado".into())),
             tx,
+            "wss://flow.example/motor/tunel".into(),
         );
 
         ger.tratar(MensagemParaOComputador::Abrir {
@@ -1038,5 +2084,752 @@ mod tests {
         tarefa.await.unwrap();
 
         assert_eq!(String::from_utf8_lossy(&buf), "{\"type\":\"user\"}\n");
+    }
+
+    impl GerenciadorDeProcessos {
+        fn com_prazo_cwd_para_teste(mut self, prazo: Duration) -> Self {
+            self.prazo_cwd = prazo;
+            self
+        }
+
+        async fn inserir_ativo_para_teste(&self, processo_id: &str, cwd: &str) {
+            let cwd_seguro = Arc::new(
+                CwdSeguro::abrir(&self.pastas.trabalho, cwd).expect("cwd de teste deve abrir"),
+            );
+            let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
+            let (morte_tx, mut morte_rx) = mpsc::unbounded_channel();
+            let encerrado = Arc::new(Notify::new());
+            let encerrado_clone = Arc::clone(&encerrado);
+            tokio::spawn(async move {
+                while let Some(cmd) = morte_rx.recv().await {
+                    if matches!(cmd, ComandoMorte::Kill) {
+                        encerrado_clone.notify_waiters();
+                        break;
+                    }
+                }
+            });
+
+            let mut guarda = self.estado.lock().await;
+            guarda.ativos.insert(
+                processo_id.to_string(),
+                ProcessoAtivo {
+                    stdin_tx,
+                    morte_tx,
+                    encerrado,
+                    cwd_seguro,
+                    transferencias: EstadoTransferenciasProcesso::novo(),
+                },
+            );
+        }
+    }
+
+    fn nova_pasta_teste_proc(nome: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "haxys_motor_cwd_{nome}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn criar_gerenciador_teste(nome: &str) -> (PathBuf, Pastas, GerenciadorDeProcessos, mpsc::Receiver<MensagemDoComputador>) {
+        let raiz = nova_pasta_teste_proc(nome);
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("teste sem AppContainer".into())),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        );
+        (raiz, pastas, ger, rx)
+    }
+
+    fn listar_temporarios_em(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entradas) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entradas
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".haxys-tmp-"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn preparar_contexto_abertura_valida_portao_e_cwd_seguro() {
+        let raiz = nova_pasta_teste_proc("ctx_abertura");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        let config_dir = pastas.sessoes.join("p1");
+        let plugins = HashMap::new();
+
+        let mut env_ok = BTreeMap::new();
+        env_ok.insert("ANTHROPIC_BASE_URL".into(), "https://flow.example/motor/api".into());
+        env_ok.insert(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde".into(),
+        );
+
+        let ok = preparar_contexto_abertura(
+            &[],
+            &env_ok,
+            "ag1/cli1",
+            &config_dir,
+            &pastas,
+            &plugins,
+            "wss://flow.example/motor/tunel",
+        )
+        .expect("contexto válido deve passar");
+        assert!(ok.cwd_seguro.raiz().ends_with(Path::new("ag1").join("cli1")));
+        drop(ok);
+
+        let mut env_ruim = env_ok.clone();
+        env_ruim.insert("ANTHROPIC_BASE_URL".into(), "https://evil.example/motor/api".into());
+        let err_portao = preparar_contexto_abertura(
+            &[],
+            &env_ruim,
+            "ag1/cli1",
+            &config_dir,
+            &pastas,
+            &plugins,
+            "wss://flow.example/motor/tunel",
+        )
+        .err()
+        .expect("origem divergente deve falhar");
+        assert_eq!(err_portao.0, MotivoDaFalhaNoComputador::Politica);
+
+        let err_cwd = preparar_contexto_abertura(
+            &[],
+            &env_ok,
+            "../fora",
+            &config_dir,
+            &pastas,
+            &plugins,
+            "wss://flow.example/motor/tunel",
+        )
+        .err()
+        .expect("cwd com escape deve falhar");
+        assert_eq!(err_cwd.0, MotivoDaFalhaNoComputador::Politica);
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn cwd_recusa_processo_errado_e_encerrado() {
+        let (raiz, _pastas, ger, mut rx) = criar_gerenciador_teste("proc_errado");
+        ger.inserir_ativo_para_teste("p_ativo", "ag/cli").await;
+
+        ger.tratar(MensagemParaOComputador::ListarCwd {
+            processo_id: "p_inexistente".into(),
+            pedido_id: "ped_1".into(),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { processo_id, pedido_id, .. }
+            if processo_id == "p_inexistente" && pedido_id == "ped_1"
+        ));
+
+        ger.registrar_saida("p_ativo").await;
+
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p_ativo".into(),
+            pedido_id: "ped_2".into(),
+            caminho: "anexos/a.txt".into(),
+            modo: ModoArquivoDoCwd::Anexo,
+            bytes: 0,
+            sha256: sha256_hex_de_bytes(b""),
+            parte: 0,
+            partes: 1,
+            base64: String::new(),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { processo_id, pedido_id, .. }
+            if processo_id == "p_ativo" && pedido_id == "ped_2"
+        ));
+
+        ger.tratar(MensagemParaOComputador::LerCwd {
+            processo_id: "p_ativo".into(),
+            pedido_id: "ped_3".into(),
+            caminho: "a.txt".into(),
+            bytes: 0,
+            sha256: sha256_hex_de_bytes(b""),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { processo_id, pedido_id, .. }
+            if processo_id == "p_ativo" && pedido_id == "ped_3"
+        ));
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn arquivo_do_cwd_vazio_e_multiplas_partes_e_modos() {
+        let (raiz, pastas, ger, mut rx) = criar_gerenciador_teste("upload_ok");
+        ger.inserir_ativo_para_teste("p1", "ag/cli").await;
+        let cwd_raiz = pastas.trabalho.join("ag").join("cli");
+
+        // Arquivo vazio em se-ausente
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_vazio".into(),
+            caminho: "vazio.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 0,
+            sha256: sha256_hex_de_bytes(b""),
+            parte: 0,
+            partes: 1,
+            base64: String::new(),
+        })
+        .await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "p1".into(),
+                pedido_id: "ped_vazio".into(),
+                gravado: true,
+            }
+        );
+        assert_eq!(std::fs::read(cwd_raiz.join("vazio.txt")).unwrap(), b"");
+
+        // Múltiplas partes em anexos/
+        let p0 = vec![b'A'; 4000];
+        let p1 = vec![b'B'; 4000];
+        let p2 = vec![b'C'; 123];
+        let mut completo = Vec::new();
+        completo.extend_from_slice(&p0);
+        completo.extend_from_slice(&p1);
+        completo.extend_from_slice(&p2);
+        let hash_completo = sha256_hex_de_bytes(&completo);
+
+        for (idx, fatia) in [p0, p1, p2].into_iter().enumerate() {
+            ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "p1".into(),
+                pedido_id: "ped_multi".into(),
+                caminho: "anexos/sub/grande.bin".into(),
+                modo: ModoArquivoDoCwd::Anexo,
+                bytes: completo.len() as u64,
+                sha256: hash_completo.clone(),
+                parte: idx as u32,
+                partes: 3,
+                base64: STANDARD.encode(&fatia),
+            })
+            .await;
+        }
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "p1".into(),
+                pedido_id: "ped_multi".into(),
+                gravado: true,
+            }
+        );
+        assert_eq!(
+            std::fs::read(cwd_raiz.join("anexos").join("sub").join("grande.bin")).unwrap(),
+            completo
+        );
+
+        // Modo anexo substitui sob anexos/
+        let novo_anexo = b"novo-conteudo";
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_sub_anexo".into(),
+            caminho: "anexos/sub/grande.bin".into(),
+            modo: ModoArquivoDoCwd::Anexo,
+            bytes: novo_anexo.len() as u64,
+            sha256: sha256_hex_de_bytes(novo_anexo),
+            parte: 0,
+            partes: 1,
+            base64: STANDARD.encode(novo_anexo),
+        })
+        .await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "p1".into(),
+                pedido_id: "ped_sub_anexo".into(),
+                gravado: true,
+            }
+        );
+        assert_eq!(
+            std::fs::read(cwd_raiz.join("anexos").join("sub").join("grande.bin")).unwrap(),
+            novo_anexo
+        );
+
+        // Modo se-ausente não sobrescreve existente e responde gravado=false
+        std::fs::write(cwd_raiz.join("existente.txt"), b"original").unwrap();
+        let substituto = b"nao-deve-sobrescrever";
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_se_ausente".into(),
+            caminho: "existente.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: substituto.len() as u64,
+            sha256: sha256_hex_de_bytes(substituto),
+            parte: 0,
+            partes: 1,
+            base64: STANDARD.encode(substituto),
+        })
+        .await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "p1".into(),
+                pedido_id: "ped_se_ausente".into(),
+                gravado: false,
+            }
+        );
+        assert_eq!(std::fs::read(cwd_raiz.join("existente.txt")).unwrap(), b"original");
+        assert!(listar_temporarios_em(&cwd_raiz).is_empty());
+
+        ger.matar_todos().await;
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn arquivo_do_cwd_recusa_hash_ordem_metadados_e_caminhos() {
+        let (raiz, pastas, ger, mut rx) = criar_gerenciador_teste("upload_erros");
+        ger.inserir_ativo_para_teste("p1", "ag/cli").await;
+        let cwd_raiz = pastas.trabalho.join("ag").join("cli");
+
+        // Hash incorreto
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_hash".into(),
+            caminho: "ruim.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 3,
+            sha256: sha256_hex_de_bytes(b"xyz"),
+            parte: 0,
+            partes: 1,
+            base64: STANDARD.encode(b"abc"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_hash"
+        ));
+        assert!(!cwd_raiz.join("ruim.txt").exists());
+        assert!(listar_temporarios_em(&cwd_raiz).is_empty());
+
+        // Ordem incorreta (parte 1 sem parte 0)
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_ordem_1".into(),
+            caminho: "a.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 6,
+            sha256: sha256_hex_de_bytes(b"abcdef"),
+            parte: 1,
+            partes: 2,
+            base64: STANDARD.encode(b"def"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_ordem_1"
+        ));
+
+        // Ordem incorreta após parte 0 (recebe parte 2 em vez de 1)
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_ordem_2".into(),
+            caminho: "b.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 6,
+            sha256: sha256_hex_de_bytes(b"abcdef"),
+            parte: 0,
+            partes: 3,
+            base64: STANDARD.encode(b"ab"),
+        })
+        .await;
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_ordem_2".into(),
+            caminho: "b.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 6,
+            sha256: sha256_hex_de_bytes(b"abcdef"),
+            parte: 2,
+            partes: 3,
+            base64: STANDARD.encode(b"ef"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_ordem_2"
+        ));
+        assert!(listar_temporarios_em(&cwd_raiz).is_empty());
+
+        // Metadado alterado entre partes
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_meta".into(),
+            caminho: "c.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 4,
+            sha256: sha256_hex_de_bytes(b"abcd"),
+            parte: 0,
+            partes: 2,
+            base64: STANDARD.encode(b"ab"),
+        })
+        .await;
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_meta".into(),
+            caminho: "outro.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 4,
+            sha256: sha256_hex_de_bytes(b"abcd"),
+            parte: 1,
+            partes: 2,
+            base64: STANDARD.encode(b"cd"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_meta"
+        ));
+        assert!(listar_temporarios_em(&cwd_raiz).is_empty());
+
+        // Modo anexo fora de anexos/ e caminhos inválidos
+        for (idx, (modo, caminho)) in [
+            (ModoArquivoDoCwd::Anexo, "fora.txt"),
+            (ModoArquivoDoCwd::Anexo, "anexos"),
+            (ModoArquivoDoCwd::SeAusente, "../fora.txt"),
+            (ModoArquivoDoCwd::SeAusente, r"sub\arq.txt"),
+            (ModoArquivoDoCwd::SeAusente, "C:/arq.txt"),
+            (ModoArquivoDoCwd::SeAusente, "arq.txt:ads"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pid = format!("ped_cam_{idx}");
+            ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "p1".into(),
+                pedido_id: pid.clone(),
+                caminho: caminho.into(),
+                modo,
+                bytes: 2,
+                sha256: sha256_hex_de_bytes(b"ok"),
+                parte: 0,
+                partes: 1,
+                base64: STANDARD.encode(b"ok"),
+            })
+            .await;
+            assert!(
+                matches!(
+                    rx.recv().await.unwrap(),
+                    MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == pid
+                ),
+                "esperava ErroCwd para '{caminho}'"
+            );
+        }
+
+        // Parte maior que 512 KiB decodificados
+        let grande = vec![0u8; protocolo::PEDACO_DO_TUNEL_BYTES + 1];
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_512k".into(),
+            caminho: "grande.bin".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: grande.len() as u64,
+            sha256: sha256_hex_de_bytes(&grande),
+            parte: 0,
+            partes: 1,
+            base64: STANDARD.encode(&grande),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_512k"
+        ));
+
+        ger.matar_todos().await;
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn limpeza_de_parcial_por_expiracao_saida_e_matar_todos() {
+        let (raiz, pastas, ger_base, mut rx) = criar_gerenciador_teste("limpeza_parcial");
+        let ger = ger_base.com_prazo_cwd_para_teste(Duration::from_millis(25));
+        ger.inserir_ativo_para_teste("p1", "ag/cli").await;
+        let cwd_raiz = pastas.trabalho.join("ag").join("cli");
+
+        // 1) Expiração por falta de progresso
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_expira".into(),
+            caminho: "parcial1.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 6,
+            sha256: sha256_hex_de_bytes(b"abcdef"),
+            parte: 0,
+            partes: 2,
+            base64: STANDARD.encode(b"abc"),
+        })
+        .await;
+
+        let erro = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("deve expirar dentro do prazo")
+            .unwrap();
+        assert!(matches!(
+            erro,
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_expira"
+        ));
+        tokio::task::yield_now().await;
+        assert!(listar_temporarios_em(&cwd_raiz).is_empty());
+
+        // 2) Limpeza ao registrar saída
+        let ger_longo = ger.clone().com_prazo_cwd_para_teste(Duration::from_secs(30));
+        ger_longo
+            .tratar(MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "p1".into(),
+                pedido_id: "ped_saida".into(),
+                caminho: "parcial2.txt".into(),
+                modo: ModoArquivoDoCwd::SeAusente,
+                bytes: 6,
+                sha256: sha256_hex_de_bytes(b"abcdef"),
+                parte: 0,
+                partes: 2,
+                base64: STANDARD.encode(b"abc"),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(listar_temporarios_em(&cwd_raiz).len(), 1);
+        ger_longo.registrar_saida("p1").await;
+        assert!(listar_temporarios_em(&cwd_raiz).is_empty());
+
+        // 3) Limpeza ao matar_todos
+        ger_longo.inserir_ativo_para_teste("p2", "ag/cli").await;
+        ger_longo
+            .tratar(MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "p2".into(),
+                pedido_id: "ped_matar".into(),
+                caminho: "parcial3.txt".into(),
+                modo: ModoArquivoDoCwd::SeAusente,
+                bytes: 6,
+                sha256: sha256_hex_de_bytes(b"abcdef"),
+                parte: 0,
+                partes: 2,
+                base64: STANDARD.encode(b"abc"),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(listar_temporarios_em(&cwd_raiz).len(), 1);
+        ger_longo.matar_todos().await;
+        assert!(listar_temporarios_em(&cwd_raiz).is_empty());
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn listar_e_ler_cwd_filtrados_tamanho_e_leitura_em_partes() {
+        let (raiz, pastas, ger, mut rx) = criar_gerenciador_teste("listar_ler");
+        ger.inserir_ativo_para_teste("p1", "ag/cli").await;
+        let cwd_raiz = pastas.trabalho.join("ag").join("cli");
+
+        // Arquivos válidos (inclui sub/anexos, pois só o primeiro segmento "anexos" é ignorado)
+        std::fs::create_dir_all(cwd_raiz.join("src")).unwrap();
+        std::fs::create_dir_all(cwd_raiz.join("sub").join("anexos")).unwrap();
+        std::fs::create_dir_all(cwd_raiz.join("anexos")).unwrap();
+        std::fs::create_dir_all(cwd_raiz.join(".git")).unwrap();
+
+        let pequeno = b"ola mundo";
+        std::fs::write(cwd_raiz.join("src").join("main.rs"), pequeno).unwrap();
+        std::fs::write(cwd_raiz.join("vazio.txt"), b"").unwrap();
+        std::fs::write(cwd_raiz.join("sub").join("anexos").join("ok.txt"), b"ok").unwrap();
+
+        // Ignorados: primeiro segmento anexos, nomes por ponto, > 32 MiB
+        std::fs::write(cwd_raiz.join("anexos").join("foto.png"), b"png").unwrap();
+        std::fs::write(cwd_raiz.join(".env"), b"SECRET=1").unwrap();
+        std::fs::write(cwd_raiz.join(".git").join("HEAD"), b"ref").unwrap();
+        {
+            let gigante = std::fs::File::create(cwd_raiz.join("gigante.bin")).unwrap();
+            gigante
+                .set_len(protocolo::LIMITE_ARQUIVO_CWD_BYTES + 1)
+                .unwrap();
+        }
+
+        // Arquivo multi-partes (> 512 KiB)
+        let mut grande = vec![b'X'; protocolo::PEDACO_DO_TUNEL_BYTES];
+        grande.extend_from_slice(&[b'Y'; 321]);
+        std::fs::write(cwd_raiz.join("grande.bin"), &grande).unwrap();
+
+        #[cfg(windows)]
+        {
+            std::fs::write(cwd_raiz.join("oculto.txt"), b"h").unwrap();
+            let _ = std::process::Command::new("attrib")
+                .args(["+H"])
+                .arg(cwd_raiz.join("oculto.txt"))
+                .status();
+
+            let fora = raiz.join("fora_junction");
+            std::fs::create_dir_all(&fora).unwrap();
+            std::fs::write(fora.join("segredo.txt"), b"s").unwrap();
+            let _ = std::process::Command::new("cmd")
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(cwd_raiz.join("atalho_j"))
+                .arg(&fora)
+                .status();
+        }
+
+        ger.tratar(MensagemParaOComputador::ListarCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_list".into(),
+        })
+        .await;
+
+        let lista = match rx.recv().await.unwrap() {
+            MensagemDoComputador::ListaCwd { itens, .. } => itens,
+            outro => panic!("esperava ListaCwd, veio {outro:?}"),
+        };
+        let caminhos: Vec<&str> = lista.iter().map(|i| i.caminho.as_str()).collect();
+        assert_eq!(
+            caminhos,
+            vec!["grande.bin", "src/main.rs", "sub/anexos/ok.txt", "vazio.txt"]
+        );
+        let item_main = lista.iter().find(|i| i.caminho == "src/main.rs").unwrap();
+        assert_eq!(item_main.bytes, pequeno.len() as u64);
+        assert_eq!(item_main.sha256, sha256_hex_de_bytes(pequeno));
+        assert!(item_main.mtime_ms > 0);
+
+        // Leitura em partes de grande.bin
+        let item_grande = lista.iter().find(|i| i.caminho == "grande.bin").unwrap();
+        ger.tratar(MensagemParaOComputador::LerCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_ler_grande".into(),
+            caminho: "grande.bin".into(),
+            bytes: item_grande.bytes,
+            sha256: item_grande.sha256.clone(),
+        })
+        .await;
+
+        let mut remontado = Vec::new();
+        for parte_esp in 0..2u32 {
+            match rx.recv().await.unwrap() {
+                MensagemDoComputador::PedacoDoCwd {
+                    pedido_id,
+                    parte,
+                    partes,
+                    base64,
+                    ..
+                } => {
+                    assert_eq!(pedido_id, "ped_ler_grande");
+                    assert_eq!(parte, parte_esp);
+                    assert_eq!(partes, 2);
+                    remontado.extend(STANDARD.decode(base64.as_bytes()).unwrap());
+                }
+                outro => panic!("esperava PedacoDoCwd, veio {outro:?}"),
+            }
+        }
+        assert_eq!(remontado, grande);
+
+        // Leitura de arquivo vazio
+        ger.tratar(MensagemParaOComputador::LerCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_ler_vazio".into(),
+            caminho: "vazio.txt".into(),
+            bytes: 0,
+            sha256: sha256_hex_de_bytes(b""),
+        })
+        .await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::PedacoDoCwd {
+                processo_id: "p1".into(),
+                pedido_id: "ped_ler_vazio".into(),
+                parte: 0,
+                partes: 1,
+                base64: String::new(),
+            }
+        );
+
+        // Leitura recusada para não inventariáveis (anexos/, .env) e para hash/tamanho alterado
+        ger.tratar(MensagemParaOComputador::LerCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_ler_anexo".into(),
+            caminho: "anexos/foto.png".into(),
+            bytes: 3,
+            sha256: sha256_hex_de_bytes(b"png"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_ler_anexo"
+        ));
+
+        ger.tratar(MensagemParaOComputador::LerCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_ler_dot".into(),
+            caminho: ".env".into(),
+            bytes: 8,
+            sha256: sha256_hex_de_bytes(b"SECRET=1"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_ler_dot"
+        ));
+
+        // Mudança no arquivo antes/durante a leitura
+        std::fs::write(cwd_raiz.join("src").join("main.rs"), b"alterado!").unwrap();
+        ger.tratar(MensagemParaOComputador::LerCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_ler_mudou".into(),
+            caminho: "src/main.rs".into(),
+            bytes: item_main.bytes,
+            sha256: item_main.sha256.clone(),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_ler_mudou"
+        ));
+
+        ger.matar_todos().await;
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn listar_cwd_devolve_erro_ao_passar_de_2000_itens() {
+        let (raiz, pastas, ger, mut rx) = criar_gerenciador_teste("limite_2000");
+        ger.inserir_ativo_para_teste("p1", "ag/cli").await;
+        let cwd_raiz = pastas.trabalho.join("ag").join("cli");
+
+        let lote = cwd_raiz.join("lote");
+        std::fs::create_dir_all(&lote).unwrap();
+        for i in 0..=protocolo::LIMITE_ITENS_CWD {
+            std::fs::File::create(lote.join(format!("f_{i:04}.txt"))).unwrap();
+        }
+
+        ger.tratar(MensagemParaOComputador::ListarCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_muitos".into(),
+        })
+        .await;
+
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_muitos"
+        ));
+
+        ger.matar_todos().await;
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 }
