@@ -11,22 +11,9 @@ use serde_json::Value;
 use super::pastas::Pastas;
 
 /// Ferramentas locais proibidas em execuções remotas vindas do servidor.
-pub const FERRAMENTAS_BLOQUEADAS: [&str; 14] = [
-    "Bash",
-    "PowerShell",
-    "Read",
-    "Write",
-    "Edit",
-    "MultiEdit",
-    "NotebookEdit",
-    "Glob",
-    "Grep",
-    "LS",
-    "WebFetch",
-    "WebSearch",
-    "BashOutput",
-    "KillShell",
-];
+/// O processo roda preso num AppContainer (ver `isolamento.rs`) e o Git Bash não inicia lá;
+/// o resto das ferramentas vale, presas às pastas do motor.
+pub const FERRAMENTAS_BLOQUEADAS: [&str; 1] = ["Bash"];
 
 const VARIAVEIS_SISTEMA: [&str; 8] = [
     "SystemRoot",
@@ -39,7 +26,7 @@ const VARIAVEIS_SISTEMA: [&str; 8] = [
     "OS",
 ];
 
-const CHAVES_RESERVADAS_UPPER: [&str; 19] = [
+const CHAVES_RESERVADAS_UPPER: [&str; 20] = [
     "SYSTEMROOT",
     "WINDIR",
     "SYSTEMDRIVE",
@@ -57,6 +44,7 @@ const CHAVES_RESERVADAS_UPPER: [&str; 19] = [
     "TMP",
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_GIT_BASH_PATH",
+    "CLAUDE_CODE_USE_POWERSHELL_TOOL",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "DISABLE_AUTOUPDATER",
 ];
@@ -336,7 +324,6 @@ pub fn montar_env(
     env_do_abrir: &BTreeMap<String, String>,
     pastas: &Pastas,
     config_dir: &Path,
-    git_bash: Option<&Path>,
 ) -> HashMap<String, String> {
     let mut env = HashMap::new();
 
@@ -359,8 +346,14 @@ pub fn montar_env(
         .or_else(|| env.get("windir"))
         .cloned()
         .unwrap_or_else(|| r"C:\Windows".to_string());
-    let path_minimo = PathBuf::from(system_root).join("System32");
-    env.insert("PATH".into(), path_minimo.to_string_lossy().into_owned());
+    let system32 = PathBuf::from(&system_root).join("System32");
+    let powershell_dir = system32.join("WindowsPowerShell").join("v1.0");
+    let path_minimo = format!(
+        "{};{}",
+        system32.to_string_lossy(),
+        powershell_dir.to_string_lossy()
+    );
+    env.insert("PATH".into(), path_minimo);
 
     let perfil = pastas.perfil.to_string_lossy().into_owned();
     env.insert("USERPROFILE".into(), perfil.clone());
@@ -382,38 +375,11 @@ pub fn montar_env(
         "CLAUDE_CONFIG_DIR".into(),
         config_dir.to_string_lossy().into_owned(),
     );
+    env.insert("CLAUDE_CODE_USE_POWERSHELL_TOOL".into(), "1".into());
     env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into());
     env.insert("DISABLE_AUTOUPDATER".into(), "1".into());
 
-    if let Some(bash) = git_bash {
-        env.insert(
-            "CLAUDE_CODE_GIT_BASH_PATH".into(),
-            bash.to_string_lossy().into_owned(),
-        );
-    }
-
     env
-}
-
-/// Procura o `bash.exe` do Git for Windows nos locais padrão de instalação.
-pub fn encontrar_git_bash() -> Option<PathBuf> {
-    let mut candidatos = Vec::new();
-    if let Some(pf) = std::env::var_os("ProgramFiles") {
-        candidatos.push(PathBuf::from(pf).join("Git").join("bin").join("bash.exe"));
-    }
-    if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
-        candidatos.push(PathBuf::from(pf86).join("Git").join("bin").join("bash.exe"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidatos.push(
-            PathBuf::from(local)
-                .join("Programs")
-                .join("Git")
-                .join("bin")
-                .join("bash.exe"),
-        );
-    }
-    candidatos.into_iter().find(|p| p.is_file())
 }
 
 /// Descarta pedidos de controle `mcp_set_servers` que tentem registrar servidor `stdio`/`command`.
@@ -553,7 +519,8 @@ mod tests {
         let itens_k: Vec<&str> = val.split(',').collect();
         assert_eq!(itens_k.iter().filter(|&&x| x == "KillShell").count(), 1);
         assert!(itens_k.contains(&"Outra"));
-        assert!(itens_k.contains(&"PowerShell"));
+        assert_eq!(itens_k.iter().filter(|&&x| x == "Bash").count(), 1);
+        assert!(!itens_k.contains(&"PowerShell"));
     }
 
     #[test]
@@ -585,7 +552,6 @@ mod tests {
     fn montar_env_do_zero_nao_vaza_e_nao_permite_sobrescrever_caminhos() {
         let pastas = Pastas::de_base(PathBuf::from(r"C:\motor"));
         let config_dir = PathBuf::from(r"C:\motor\sessoes\proc_1");
-        let bash = PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
 
         let mut env_abrir = BTreeMap::new();
         env_abrir.insert("PATH".into(), r"C:\evil".into());
@@ -593,6 +559,7 @@ mod tests {
         env_abrir.insert("FOO_ALEATORIA".into(), "nao_entra".into());
         env_abrir.insert("CLAUDE_CONFIG_DIR".into(), r"C:\outro".into());
         env_abrir.insert("CLAUDE_CODE_GIT_BASH_PATH".into(), r"C:\evil\bash.exe".into());
+        env_abrir.insert("CLAUDE_CODE_USE_POWERSHELL_TOOL".into(), "0".into());
         env_abrir.insert("DISABLE_AUTOUPDATER".into(), "0".into());
         env_abrir.insert("CLAUDE_CODE_SSE_PORT".into(), "1234".into());
         env_abrir.insert("CLAUDE_AGENT_SDK_VERSION".into(), "1.0".into());
@@ -601,15 +568,18 @@ mod tests {
         env_abrir.insert("DISABLE_TELEMETRY".into(), "1".into());
         env_abrir.insert("MAX_THINKING_TOKENS".into(), "8000".into());
 
-        let env = montar_env(&env_abrir, &pastas, &config_dir, Some(&bash));
+        let env = montar_env(&env_abrir, &pastas, &config_dir);
 
         let system_root = std::env::var("SystemRoot")
             .or_else(|_| std::env::var("windir"))
             .unwrap_or_else(|_| r"C:\Windows".to_string());
-        let esperado_path = PathBuf::from(system_root)
-            .join("System32")
-            .to_string_lossy()
-            .into_owned();
+        let system32 = PathBuf::from(&system_root).join("System32");
+        let powershell_dir = system32.join("WindowsPowerShell").join("v1.0");
+        let esperado_path = format!(
+            "{};{}",
+            system32.to_string_lossy(),
+            powershell_dir.to_string_lossy()
+        );
 
         assert_eq!(env.get("PATH").map(String::as_str), Some(esperado_path.as_str()));
         assert_eq!(env.get("USERPROFILE").map(String::as_str), Some(r"C:\motor\perfil"));
@@ -628,9 +598,10 @@ mod tests {
             env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
             Some(r"C:\motor\sessoes\proc_1")
         );
+        assert!(!env.contains_key("CLAUDE_CODE_GIT_BASH_PATH"));
         assert_eq!(
-            env.get("CLAUDE_CODE_GIT_BASH_PATH").map(String::as_str),
-            Some(r"C:\Program Files\Git\bin\bash.exe")
+            env.get("CLAUDE_CODE_USE_POWERSHELL_TOOL").map(String::as_str),
+            Some("1")
         );
         assert_eq!(
             env.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").map(String::as_str),
