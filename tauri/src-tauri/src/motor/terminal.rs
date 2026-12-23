@@ -827,6 +827,7 @@ async fn baixar_e_instalar(pastas: &Pastas) -> Result<(), String> {
     let _ = tokio::fs::remove_file(&parcial).await;
 
     let resultado = async {
+        super::garantir_criptografia();
         let cliente = reqwest::Client::builder()
             .connect_timeout(TIMEOUT_CONEXAO)
             .build()
@@ -2362,6 +2363,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let porta = listener.local_addr().unwrap().port();
         drop(listener);
+        crate::motor::garantir_criptografia();
         let cliente = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .build()

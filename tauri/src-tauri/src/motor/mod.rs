@@ -95,6 +95,16 @@ struct MotorInterno {
     ao_matar_todos_teste: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
+/// Liga o provedor de criptografia do TLS. O `reqwest` daqui não traz um, e contar com o que o
+/// túnel instala ao conectar faria um download feito antes dele derrubar a tarefa.
+pub(crate) fn garantir_criptografia() {
+    static UMA_VEZ: std::sync::Once = std::sync::Once::new();
+    UMA_VEZ.call_once(|| {
+        // Err = outro módulo já instalou; serve igual.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// Handle clonável do motor compartilhado entre o túnel, os comandos da ponte e os processos.
 #[derive(Clone)]
 pub struct Motor {
@@ -1131,6 +1141,10 @@ mod tests {
         let pwsh_bytes = b"pwsh-teste";
         std::fs::write(terminal::caminho_do_pwsh(pastas), pwsh_bytes).unwrap();
         std::fs::write(terminal::caminho_do_gancho(pastas), GANCHO_EMBUTIDO).unwrap();
+        let dll = b"dll-teste";
+        std::fs::write(dir.join("pwsh.dll"), dll).unwrap();
+        std::fs::write(dir.join("System.Management.Automation.dll"), dll).unwrap();
+        let sha_dll = format!("{:x}", Sha256::digest(dll));
 
         let mut h_pwsh = Sha256::new();
         h_pwsh.update(pwsh_bytes);
@@ -1143,7 +1157,13 @@ mod tests {
         let verificado = serde_json::json!({
             "versao": terminal::VERSAO,
             "pwsh": { "sha256": sha_pwsh, "size": pwsh_bytes.len() as u64 },
-            "gancho": { "sha256": sha_gancho, "size": GANCHO_EMBUTIDO.len() as u64 }
+            "gancho": { "sha256": sha_gancho, "size": GANCHO_EMBUTIDO.len() as u64 },
+            "arquivos": {
+                "pwsh.exe": { "sha256": sha_pwsh, "size": pwsh_bytes.len() as u64 },
+                "pwsh.dll": { "sha256": sha_dll, "size": dll.len() as u64 },
+                "System.Management.Automation.dll": { "sha256": sha_dll, "size": dll.len() as u64 },
+                "gancho.dll": { "sha256": sha_gancho, "size": GANCHO_EMBUTIDO.len() as u64 }
+            }
         });
         std::fs::write(
             dir.join("verificado.json"),
