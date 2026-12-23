@@ -399,7 +399,7 @@ mod imp {
                     pastas.processos.display()
                 )
             })?;
-            super::pastas::remover_sem_seguir_links(&entrada.path())?;
+            super::super::pastas::remover_sem_seguir_links(&entrada.path())?;
         }
         drop(_guarda_proc);
 
