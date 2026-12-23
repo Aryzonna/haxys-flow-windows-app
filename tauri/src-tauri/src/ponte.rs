@@ -249,6 +249,9 @@ pub async fn app_atualizacao_procurar(app: AppHandle<Wry>) -> atualizador::Estad
 
 #[tauri::command]
 pub async fn app_atualizacao_instalar(app: AppHandle<Wry>) -> Ok0 {
+    if let Some(motor) = app.try_state::<Motor>() {
+        motor.encerrar().await;
+    }
     match atualizador::instalar(&app).await {
         Ok(()) => Ok0::sim(),
         Err(e) => Ok0::nao(e),
@@ -312,6 +315,9 @@ pub fn jarvis_console(nivel: String, mensagem: String) {
 /// sessão apagada mostraria telas de erro e nenhuma explicação. O aviso é dado na tela, antes.
 #[tauri::command]
 pub async fn app_manutencao_sair_das_contas(app: AppHandle<Wry>) -> Ok0 {
+    if let Some(motor) = app.try_state::<Motor>() {
+        motor.encerrar().await;
+    }
     if let Some((_, v)) = app.webviews().into_iter().next() {
         let _ = v.clear_all_browsing_data();
     }
@@ -346,6 +352,9 @@ pub fn app_manutencao_limpar_log() -> Ok0 {
 
 #[tauri::command]
 pub async fn app_reiniciar(app: AppHandle<Wry>) -> Ok0 {
+    if let Some(motor) = app.try_state::<Motor>() {
+        motor.encerrar().await;
+    }
     crate::marcar_saindo(&app);
     app.restart();
 }

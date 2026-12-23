@@ -5,10 +5,11 @@
 //! recusa (401/403/4000/4003).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
@@ -17,7 +18,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use super::claude;
 use super::cofre;
-use super::processos::{self, GerenciadorDeProcessos};
+use super::processos::{self, GerenciadorDeProcessos, MensagemComOrcamento, SaidaComOrcamento};
 use super::protocolo::{
     self, EstadoDoClaudeNoOla, MensagemDoComputador, MensagemParaOComputador,
 };
@@ -35,6 +36,7 @@ const ESPERA_INICIAL_SEG: u64 = 1;
 const ESPERA_MAXIMA_SEG: u64 = 60;
 const ESPERA_RECUSA_403_SEG: u64 = 10 * 60;
 const ESPERA_SUBSTITUIDO_4000_SEG: u64 = 60;
+const LIMITE_FALHAS_PROXY: u32 = 5;
 
 const CODIGO_WS_SUBSTITUIDO: u16 = 4000;
 const CODIGO_WS_DESVINCULADO: u16 = 4001;
@@ -42,6 +44,7 @@ const CODIGO_WS_RECUSADO: u16 = 4003;
 
 const MSG_DESVINCULADO: &str = "Este computador foi desvinculado.";
 const MSG_RECUSADO: &str = "Desligado pela agência ou ainda não liberado.";
+const MSG_PROXY_SISTEMA: &str = "Sua rede usa proxy; os agentes seguem na nuvem.";
 
 enum FalhaDeConexao {
     Parar,
@@ -153,8 +156,28 @@ pub fn url_do_tunel(base: &str) -> Result<String, String> {
 }
 
 /// Laço principal do túnel: conecta enquanto houver pareamento válido e não houver sinal de parada.
-pub async fn executar_laco(motor: Motor, mut parar_rx: watch::Receiver<bool>) {
-    let mut espera_seg = ESPERA_INICIAL_SEG;
+pub async fn executar_laco(motor: Motor, parar_rx: watch::Receiver<bool>) {
+    executar_laco_com(
+        motor,
+        parar_rx,
+        Duration::from_secs(ESPERA_INICIAL_SEG),
+        Duration::from_secs(ESPERA_MAXIMA_SEG),
+        sistema_tem_proxy_configurado,
+    )
+    .await;
+}
+
+async fn executar_laco_com<F>(
+    motor: Motor,
+    mut parar_rx: watch::Receiver<bool>,
+    espera_inicial: Duration,
+    espera_maxima: Duration,
+    tem_proxy: F,
+) where
+    F: Fn() -> bool,
+{
+    let mut espera = espera_inicial;
+    let mut falhas_consecutivas: u32 = 0;
 
     loop {
         if *parar_rx.borrow() {
@@ -193,9 +216,13 @@ pub async fn executar_laco(motor: Motor, mut parar_rx: watch::Receiver<bool>) {
         crate::log_info!("motor/tunel: conectando a {url_ws}");
 
         let ws_stream = match conectar(&url_ws, &token, &versao_app, &mut parar_rx).await {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                falhas_consecutivas = 0;
+                stream
+            }
             Err(FalhaDeConexao::Parar) => break,
             Err(FalhaDeConexao::Desvinculado401) => {
+                falhas_consecutivas = 0;
                 crate::log_warn!("motor/tunel: recusa 401 — computador desvinculado");
                 if !*parar_rx.borrow() {
                     motor.desparear_por_recusa_401(MSG_DESVINCULADO).await;
@@ -203,9 +230,10 @@ pub async fn executar_laco(motor: Motor, mut parar_rx: watch::Receiver<bool>) {
                 break;
             }
             Err(FalhaDeConexao::Recusado403) => {
+                falhas_consecutivas = 0;
                 crate::log_warn!("motor/tunel: recusa 403 — {MSG_RECUSADO}");
                 motor.atualizar_conexao(false, Some(Some(MSG_RECUSADO.to_string()))).await;
-                espera_seg = ESPERA_INICIAL_SEG;
+                espera = espera_inicial;
                 if dormir_interruptivel(Duration::from_secs(ESPERA_RECUSA_403_SEG), &mut parar_rx)
                     .await
                 {
@@ -214,22 +242,25 @@ pub async fn executar_laco(motor: Motor, mut parar_rx: watch::Receiver<bool>) {
                 continue;
             }
             Err(FalhaDeConexao::Transiente(motivo)) => {
+                falhas_consecutivas = falhas_consecutivas.saturating_add(1);
+                let msg_erro = mensagem_erro_conexao(falhas_consecutivas, &motivo, &tem_proxy);
                 crate::log_warn!(
-                    "motor/tunel: falha ao conectar ({motivo}); nova tentativa em {espera_seg} s"
+                    "motor/tunel: falha ao conectar ({motivo}); tentativa {falhas_consecutivas}; nova tentativa em {} s",
+                    espera.as_secs()
                 );
                 motor
-                    .atualizar_conexao(false, Some(Some(format!("Falha ao conectar: {motivo}"))))
+                    .atualizar_conexao(false, Some(Some(msg_erro)))
                     .await;
-                let dormir = espera_seg;
-                espera_seg = (espera_seg * 2).min(ESPERA_MAXIMA_SEG);
-                if dormir_interruptivel(Duration::from_secs(dormir), &mut parar_rx).await {
+                let dormir = espera;
+                espera = (espera * 2).min(espera_maxima);
+                if dormir_interruptivel(dormir, &mut parar_rx).await {
                     break;
                 }
                 continue;
             }
         };
 
-        espera_seg = ESPERA_INICIAL_SEG;
+        espera = espera_inicial;
         let motivo = conduzir_conexao(&motor, &url_ws, ws_stream, &mut parar_rx).await;
 
         match motivo {
@@ -246,7 +277,7 @@ pub async fn executar_laco(motor: Motor, mut parar_rx: watch::Receiver<bool>) {
                 motor
                     .atualizar_conexao(false, Some(Some(MSG_RECUSADO.to_string())))
                     .await;
-                espera_seg = ESPERA_INICIAL_SEG;
+                espera = espera_inicial;
                 if dormir_interruptivel(Duration::from_secs(ESPERA_RECUSA_403_SEG), &mut parar_rx)
                     .await
                 {
@@ -258,7 +289,7 @@ pub async fn executar_laco(motor: Motor, mut parar_rx: watch::Receiver<bool>) {
                     "motor/tunel: outra conexão assumiu este computador (4000); tentando em {} s",
                     ESPERA_SUBSTITUIDO_4000_SEG
                 );
-                espera_seg = ESPERA_INICIAL_SEG;
+                espera = espera_inicial;
                 if dormir_interruptivel(
                     Duration::from_secs(ESPERA_SUBSTITUIDO_4000_SEG),
                     &mut parar_rx,
@@ -270,11 +301,12 @@ pub async fn executar_laco(motor: Motor, mut parar_rx: watch::Receiver<bool>) {
             }
             MotivoEncerramento::Queda(detalhe) => {
                 crate::log_warn!(
-                    "motor/tunel: conexão encerrada ({detalhe}); reconectando em {espera_seg} s"
+                    "motor/tunel: conexão encerrada ({detalhe}); reconectando em {} s",
+                    espera.as_secs()
                 );
-                let dormir = espera_seg;
-                espera_seg = (espera_seg * 2).min(ESPERA_MAXIMA_SEG);
-                if dormir_interruptivel(Duration::from_secs(dormir), &mut parar_rx).await {
+                let dormir = espera;
+                espera = (espera * 2).min(espera_maxima);
+                if dormir_interruptivel(dormir, &mut parar_rx).await {
                     break;
                 }
             }
@@ -283,6 +315,168 @@ pub async fn executar_laco(motor: Motor, mut parar_rx: watch::Receiver<bool>) {
 
     motor.definir_conectado(false).await;
     crate::log_info!("motor/tunel: laço encerrado");
+}
+
+fn mensagem_erro_conexao<F>(falhas_consecutivas: u32, motivo: &str, tem_proxy: F) -> String
+where
+    F: FnOnce() -> bool,
+{
+    if falhas_consecutivas >= LIMITE_FALHAS_PROXY && tem_proxy() {
+        MSG_PROXY_SISTEMA.to_string()
+    } else {
+        format!("Falha ao conectar: {motivo}")
+    }
+}
+
+fn parse_proxy_registry_values(
+    proxy_enable: Option<u32>,
+    proxy_server: Option<&str>,
+    auto_config_url: Option<&str>,
+) -> bool {
+    let manual = proxy_enable == Some(1)
+        && proxy_server.is_some_and(|s| !s.trim().is_empty());
+    let pac = auto_config_url.is_some_and(|s| !s.trim().is_empty());
+    manual || pac
+}
+
+#[cfg(windows)]
+fn sistema_tem_proxy_configurado() -> bool {
+    use core::ffi::c_void;
+
+    type Hkey = *mut c_void;
+    const HKEY_CURRENT_USER: Hkey = (-2147483647i32 as isize) as Hkey;
+    const KEY_READ: u32 = 0x0002_0019;
+    const ERROR_SUCCESS: i32 = 0;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            lpsubkey: *const u16,
+            uloptions: u32,
+            samdesired: u32,
+            phkresult: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            lpvaluename: *const u16,
+            lpreserved: *const u32,
+            lptype: *mut u32,
+            lpdata: *mut u8,
+            lpcbdata: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    struct GuardaHkey(Hkey);
+    impl Drop for GuardaHkey {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn utf16_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(core::iter::once(0)).collect()
+    }
+
+    fn ler_dword(hkey: Hkey, nome: &str) -> Option<u32> {
+        let nome_w = utf16_z(nome);
+        let mut tipo: u32 = 0;
+        let mut valor: u32 = 0;
+        let mut tam: u32 = core::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                nome_w.as_ptr(),
+                core::ptr::null(),
+                &mut tipo,
+                (&mut valor as *mut u32).cast::<u8>(),
+                &mut tam,
+            )
+        };
+        if status == ERROR_SUCCESS && tipo == REG_DWORD && tam == 4 {
+            Some(valor)
+        } else {
+            None
+        }
+    }
+
+    fn ler_string(hkey: Hkey, nome: &str) -> Option<String> {
+        let nome_w = utf16_z(nome);
+        let mut tipo: u32 = 0;
+        let mut tam: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                nome_w.as_ptr(),
+                core::ptr::null(),
+                &mut tipo,
+                core::ptr::null_mut(),
+                &mut tam,
+            )
+        };
+        if status != ERROR_SUCCESS || tam == 0 || (tipo != REG_SZ && tipo != REG_EXPAND_SZ) {
+            return None;
+        }
+        let qtd_u16 = (tam as usize + 1) / 2;
+        let mut buf = vec![0u16; qtd_u16];
+        let mut tam_leitura = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                nome_w.as_ptr(),
+                core::ptr::null(),
+                &mut tipo,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut tam_leitura,
+            )
+        };
+        if status != ERROR_SUCCESS || (tipo != REG_SZ && tipo != REG_EXPAND_SZ) {
+            return None;
+        }
+        let n_u16 = (tam_leitura as usize / 2).min(buf.len());
+        let slice = &buf[..n_u16];
+        let sem_nulo = slice.split(|&c| c == 0).next().unwrap_or(slice);
+        Some(String::from_utf16_lossy(sem_nulo))
+    }
+
+    let subkey = utf16_z(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey: Hkey = core::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return false;
+    }
+    let _guarda = GuardaHkey(hkey);
+
+    let proxy_enable = ler_dword(hkey, "ProxyEnable");
+    let proxy_server = ler_string(hkey, "ProxyServer");
+    let auto_config_url = ler_string(hkey, "AutoConfigURL");
+
+    parse_proxy_registry_values(
+        proxy_enable,
+        proxy_server.as_deref(),
+        auto_config_url.as_deref(),
+    )
+}
+
+#[cfg(not(windows))]
+fn sistema_tem_proxy_configurado() -> bool {
+    false
 }
 
 async fn conectar(
@@ -337,12 +531,43 @@ async fn conduzir_conexao(
     >,
     parar_rx: &mut watch::Receiver<bool>,
 ) -> MotivoEncerramento {
+    let claude_pronto_rx = motor.claude_coordenador().ficou_pronto();
+    let terminal_pronto_rx = terminal::ficou_pronto();
+    let prep_pronta_rx = motor.observar_preparacao_pronta();
+    conduzir_conexao_com_observadores(
+        motor,
+        url_ws,
+        ws_stream,
+        parar_rx,
+        claude_pronto_rx,
+        terminal_pronto_rx,
+        prep_pronta_rx,
+    )
+    .await
+}
+
+async fn conduzir_conexao_com_observadores<S>(
+    motor: &Motor,
+    url_ws: &str,
+    ws_stream: tokio_tungstenite::WebSocketStream<S>,
+    parar_rx: &mut watch::Receiver<bool>,
+    mut claude_pronto_rx: watch::Receiver<bool>,
+    mut terminal_pronto_rx: watch::Receiver<bool>,
+    mut prep_pronta_rx: watch::Receiver<bool>,
+) -> MotivoEncerramento
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     motor.atualizar_conexao(true, Some(None)).await;
     crate::log_info!("motor/tunel: conectado a {url_ws}");
 
+    let _ = claude_pronto_rx.borrow_and_update();
+    let _ = terminal_pronto_rx.borrow_and_update();
+    let _ = prep_pronta_rx.borrow_and_update();
+
     let (ws_tx, mut ws_rx) = ws_stream.split();
-    let (saida_tx, mut saida_rx) = mpsc::channel::<MensagemDoComputador>(CAPACIDADE_CANAL_SAIDA);
-    let processos = GerenciadorDeProcessos::novo(
+    let (saida_tx, mut saida_rx) = SaidaComOrcamento::padrao(CAPACIDADE_CANAL_SAIDA);
+    let processos = GerenciadorDeProcessos::novo_com_orcamento(
         motor.pastas().clone(),
         motor.isolamento(),
         saida_tx.clone(),
@@ -351,13 +576,14 @@ async fn conduzir_conexao(
     motor.registrar_gerenciador(&processos);
     let _guarda_gerenciador = GuardaGerenciador { motor };
     let mut contagem_rx = processos.observar_contagem();
+    let reanunciar_notify = Arc::new(Notify::new());
 
     let (escritor_caiu_tx, mut escritor_caiu_rx) = oneshot::channel::<String>();
     let mut parar_escritor_rx = parar_rx.clone();
     let escritor = tokio::spawn(async move {
         let mut ws_tx = ws_tx;
         loop {
-            let msg = tokio::select! {
+            let item: MensagemComOrcamento = tokio::select! {
                 biased;
                 _ = esperar_parada(&mut parar_escritor_rx) => break,
                 recebida = saida_rx.recv() => match recebida {
@@ -365,8 +591,8 @@ async fn conduzir_conexao(
                     None => break,
                 },
             };
-            registrar_log_saida(&msg);
-            let Some(json) = serializar_mensagem_saida(&msg) else {
+            registrar_log_saida(&item.mensagem);
+            let Some(json) = serializar_mensagem_saida(&item.mensagem) else {
                 continue;
             };
             let envio = tokio::select! {
@@ -374,6 +600,7 @@ async fn conduzir_conexao(
                 _ = esperar_parada(&mut parar_escritor_rx) => break,
                 res = tokio::time::timeout(TIMEOUT_ESCRITA_WS, ws_tx.send(Message::text(json))) => res,
             };
+            drop(item);
             match envio {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
@@ -390,6 +617,7 @@ async fn conduzir_conexao(
     });
 
     let ola_inicial = construir_ola(motor, &processos).await;
+    let mut ultimo_ola_anunciado = resumo_ola(&ola_inicial);
     match enviar_ou_parar(&saida_tx, ola_inicial, parar_rx).await {
         ResultadoEnvio::Enviado => {}
         ResultadoEnvio::Parar => {
@@ -429,6 +657,64 @@ async fn conduzir_conexao(
                 let n = *contagem_rx.borrow_and_update();
                 motor.definir_processos(n).await;
             }
+            Ok(()) = claude_pronto_rx.changed() => {
+                if *claude_pronto_rx.borrow_and_update() {
+                    if let Some(motivo) = reavaliar_e_reenviar_ola(
+                        motor,
+                        &processos,
+                        &saida_tx,
+                        parar_rx,
+                        &mut ultimo_ola_anunciado,
+                    )
+                    .await
+                    {
+                        break motivo;
+                    }
+                }
+            }
+            Ok(()) = terminal_pronto_rx.changed() => {
+                if *terminal_pronto_rx.borrow_and_update() {
+                    if let Some(motivo) = reavaliar_e_reenviar_ola(
+                        motor,
+                        &processos,
+                        &saida_tx,
+                        parar_rx,
+                        &mut ultimo_ola_anunciado,
+                    )
+                    .await
+                    {
+                        break motivo;
+                    }
+                }
+            }
+            Ok(()) = prep_pronta_rx.changed() => {
+                if *prep_pronta_rx.borrow_and_update() {
+                    if let Some(motivo) = reavaliar_e_reenviar_ola(
+                        motor,
+                        &processos,
+                        &saida_tx,
+                        parar_rx,
+                        &mut ultimo_ola_anunciado,
+                    )
+                    .await
+                    {
+                        break motivo;
+                    }
+                }
+            }
+            _ = reanunciar_notify.notified() => {
+                if let Some(motivo) = reavaliar_e_reenviar_ola(
+                    motor,
+                    &processos,
+                    &saida_tx,
+                    parar_rx,
+                    &mut ultimo_ola_anunciado,
+                )
+                .await
+                {
+                    break motivo;
+                }
+            }
             _ = intervalo_batida.tick() => {
                 match enviar_ou_parar(&saida_tx, MensagemDoComputador::Batida, parar_rx).await {
                     ResultadoEnvio::Enviado => {}
@@ -459,6 +745,7 @@ async fn conduzir_conexao(
                                     motor,
                                     &processos,
                                     &saida_tx,
+                                    &reanunciar_notify,
                                     msg,
                                     parar_rx,
                                 )
@@ -517,7 +804,7 @@ fn serializar_mensagem_saida(msg: &MensagemDoComputador) -> Option<String> {
 }
 
 async fn enviar_ou_parar(
-    saida_tx: &mpsc::Sender<MensagemDoComputador>,
+    saida_tx: &SaidaComOrcamento,
     msg: MensagemDoComputador,
     parar_rx: &mut watch::Receiver<bool>,
 ) -> ResultadoEnvio {
@@ -529,16 +816,48 @@ async fn enviar_ou_parar(
         _ = esperar_parada(parar_rx) => ResultadoEnvio::Parar,
         res = tokio::time::timeout(TIMEOUT_ESCRITA_WS, saida_tx.send(msg)) => match res {
             Ok(Ok(())) => ResultadoEnvio::Enviado,
-            Ok(Err(_)) => ResultadoEnvio::Falha("canal de saída fechado"),
+            Ok(Err(())) => ResultadoEnvio::Falha("canal de saída fechado"),
             Err(_) => ResultadoEnvio::Falha("tempo esgotado ao enfileirar envio no túnel"),
         },
+    }
+}
+
+fn resumo_ola(msg: &MensagemDoComputador) -> (Option<String>, bool) {
+    match msg {
+        MensagemDoComputador::Ola { claude, .. } => (claude.versao.clone(), claude.pronto),
+        _ => (None, false),
+    }
+}
+
+async fn reavaliar_e_reenviar_ola(
+    motor: &Motor,
+    processos: &GerenciadorDeProcessos,
+    saida_tx: &SaidaComOrcamento,
+    parar_rx: &mut watch::Receiver<bool>,
+    ultimo_ola_anunciado: &mut (Option<String>, bool),
+) -> Option<MotivoEncerramento> {
+    motor.reavaliar_claude_pronto().await;
+    let ola = construir_ola(motor, processos).await;
+    let resumo = resumo_ola(&ola);
+    if resumo.1 && resumo != *ultimo_ola_anunciado {
+        match enviar_ou_parar(saida_tx, ola, parar_rx).await {
+            ResultadoEnvio::Enviado => {
+                *ultimo_ola_anunciado = resumo;
+                None
+            }
+            ResultadoEnvio::Parar => Some(MotivoEncerramento::Parar),
+            ResultadoEnvio::Falha(motivo) => Some(MotivoEncerramento::Queda(motivo.into())),
+        }
+    } else {
+        None
     }
 }
 
 async fn tratar_mensagem_recebida(
     motor: &Motor,
     processos: &GerenciadorDeProcessos,
-    saida_tx: &mpsc::Sender<MensagemDoComputador>,
+    saida_tx: &SaidaComOrcamento,
+    reanunciar_notify: &Arc<Notify>,
     msg: MensagemParaOComputador,
     parar_rx: &mut watch::Receiver<bool>,
 ) -> Option<MotivoEncerramento> {
@@ -569,8 +888,6 @@ async fn tratar_mensagem_recebida(
                 let ja_pronto_em_disco =
                     claude::pronto(motor.pastas(), versao) && motor.pronto_geral_ok();
                 let estado_anterior = motor.estado().await.claude;
-                let ja_anunciado_pronto =
-                    estado_anterior.pronto && estado_anterior.versao.as_deref() == Some(versao);
 
                 if estado_anterior.versao.as_deref() != Some(versao)
                     || estado_anterior.pronto != ja_pronto_em_disco
@@ -586,8 +903,7 @@ async fn tratar_mensagem_recebida(
                 }
 
                 let motor_c = motor.clone();
-                let processos_c = processos.clone();
-                let saida_c = saida_tx.clone();
+                let reanunciar_c = Arc::clone(reanunciar_notify);
                 let versao_c = versao.to_string();
                 let mut parar_c = parar_rx.clone();
                 tokio::spawn(async move {
@@ -616,26 +932,14 @@ async fn tratar_mensagem_recebida(
 
                     if let Err(motivo) = resultado.1 {
                         crate::log_warn!("motor/tunel: falha ao preparar PowerShell: {motivo}");
-                        if motor_c.estado().await.erro.is_none() {
-                            motor_c
-                                .definir_erro(format!("Falha ao preparar terminal: {motivo}"))
-                                .await;
-                        }
                     }
 
                     motor_c.reavaliar_claude_pronto().await;
-
-                    let claude_final = motor_c.estado().await.claude;
-                    if !ja_anunciado_pronto
-                        && claude_final.pronto
-                        && claude_final.versao.as_deref() == Some(versao_c.as_str())
-                    {
-                        let ola = construir_ola(&motor_c, &processos_c).await;
-                        let _ = enviar_ou_parar(&saida_c, ola, &mut parar_c).await;
-                    }
+                    reanunciar_c.notify_one();
                 });
             } else if !terminal::pronto(motor.pastas()) {
                 let motor_c = motor.clone();
+                let reanunciar_c = Arc::clone(reanunciar_notify);
                 let mut parar_c = parar_rx.clone();
                 tokio::spawn(async move {
                     crate::log_info!(
@@ -651,6 +955,7 @@ async fn tratar_mensagem_recebida(
                         crate::log_warn!("motor/tunel: falha ao preparar PowerShell: {motivo}");
                     } else {
                         motor_c.reavaliar_claude_pronto().await;
+                        reanunciar_c.notify_one();
                     }
                 });
             }
@@ -748,6 +1053,7 @@ async fn dormir_interruptivel(duracao: Duration, parar_rx: &mut watch::Receiver<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
 
     #[test]
     fn url_do_tunel_converte_esquemas_e_ajusta_caminho() {
@@ -901,12 +1207,12 @@ mod tests {
 
     #[tokio::test]
     async fn enviar_ou_parar_nao_trava_com_canal_cheio() {
-        let (tx, _rx) = mpsc::channel(1);
-        tx.send(MensagemDoComputador::Batida).await.unwrap();
+        let (saida, _rx) = SaidaComOrcamento::padrao(1);
+        saida.send(MensagemDoComputador::Batida).await.unwrap();
 
         let (parar_tx, mut parar_rx) = watch::channel(false);
         let tarefa = tokio::spawn(async move {
-            enviar_ou_parar(&tx, MensagemDoComputador::Batida, &mut parar_rx).await
+            enviar_ou_parar(&saida, MensagemDoComputador::Batida, &mut parar_rx).await
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1020,6 +1326,283 @@ mod tests {
             outro => panic!("esperava Ola, veio {outro:?}"),
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ola_reenviado_ao_ficar_pronto() {
+        // Caso 1: `claude` fica pronto via `CoordenadorDeDownload::ficou_pronto()`.
+        let base = std::env::temp_dir().join(format!(
+            "haxys_tunel_reenvia_ola_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let pastas = crate::motor::pastas::Pastas::de_base(base.clone());
+        pastas.criar_todas().unwrap();
+
+        let iso_ok = crate::motor::isolamento::preparar_com_nomes(
+            &[&format!("HaxysFlow.TunelReenvia.{}", std::process::id())],
+            &pastas,
+        )
+        .unwrap();
+        crate::motor::tests::preparar_terminal_teste(&pastas);
+        let motor = Motor::de_teste(pastas.clone(), Ok(iso_ok));
+        motor
+            .definir_claude(EstadoDoClaude {
+                versao: Some("2.1.332".into()),
+                pronto: false,
+                baixando: false,
+                progresso: None,
+            })
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let porta = listener.local_addr().unwrap().port();
+
+        let servidor = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let primeiro = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let segundo = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            (primeiro, segundo, ws)
+        });
+
+        let (ws_cliente, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{porta}/motor/tunel"))
+            .await
+            .unwrap();
+        let (parar_tx, mut parar_rx) = watch::channel(false);
+        let claude_rx = motor.claude_coordenador().ficou_pronto();
+        let (_term_tx, term_rx) = watch::channel(false);
+        let prep_rx = motor.observar_preparacao_pronta();
+
+        let motor_conn = motor.clone();
+        let conn_task = tokio::spawn(async move {
+            conduzir_conexao_com_observadores(
+                &motor_conn,
+                &format!("ws://127.0.0.1:{porta}/motor/tunel"),
+                ws_cliente,
+                &mut parar_rx,
+                claude_rx,
+                term_rx,
+                prep_rx,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        crate::motor::tests::preparar_claude_teste(&pastas, "2.1.332");
+        claude::garantir_versao(&motor, "2.1.332").await;
+
+        let (primeiro, segundo, ws_srv) = servidor.await.unwrap();
+        let txt1 = match primeiro {
+            Message::Text(t) => t,
+            outro => panic!("esperava texto WS no primeiro Ola, veio {outro:?}"),
+        };
+        let txt2 = match segundo {
+            Message::Text(t) => t,
+            outro => panic!("esperava texto WS no segundo Ola, veio {outro:?}"),
+        };
+        let msg1: MensagemDoComputador = serde_json::from_str(txt1.as_str()).unwrap();
+        let msg2: MensagemDoComputador = serde_json::from_str(txt2.as_str()).unwrap();
+
+        match msg1 {
+            MensagemDoComputador::Ola { claude, .. } => assert!(!claude.pronto),
+            outro => panic!("esperava Ola inicial, veio {outro:?}"),
+        }
+        match msg2 {
+            MensagemDoComputador::Ola { claude, .. } => {
+                assert!(claude.pronto, "segundo Ola deve anunciar pronto=true");
+                assert_eq!(claude.versao.as_deref(), Some("2.1.332"));
+            }
+            outro => panic!("esperava segundo Ola, veio {outro:?}"),
+        }
+
+        let _ = parar_tx.send(true);
+        drop(ws_srv);
+        let _ = conn_task.await;
+
+        // Caso 2: `terminal` fica pronto via `ficou_pronto()` e reenvia `ola`.
+        let base2 = std::env::temp_dir().join(format!(
+            "haxys_tunel_reenvia_term_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base2);
+        let pastas2 = crate::motor::pastas::Pastas::de_base(base2.clone());
+        pastas2.criar_todas().unwrap();
+        let iso_ok2 = crate::motor::isolamento::preparar_com_nomes(
+            &[&format!("HaxysFlow.TunelTerm.{}", std::process::id())],
+            &pastas2,
+        )
+        .unwrap();
+        crate::motor::tests::preparar_claude_teste(&pastas2, "2.1.332");
+        let motor2 = Motor::de_teste(pastas2.clone(), Ok(iso_ok2));
+        motor2
+            .definir_claude(EstadoDoClaude {
+                versao: Some("2.1.332".into()),
+                pronto: false,
+                baixando: false,
+                progresso: None,
+            })
+            .await;
+
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let porta2 = listener2.local_addr().unwrap().port();
+        let servidor2 = tokio::spawn(async move {
+            let (tcp, _) = listener2.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let primeiro = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let segundo = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            (primeiro, segundo, ws)
+        });
+
+        let (ws_cliente2, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{porta2}/motor/tunel"))
+            .await
+            .unwrap();
+        let (parar_tx2, mut parar_rx2) = watch::channel(false);
+        let claude_rx2 = motor2.claude_coordenador().ficou_pronto();
+        let (term_tx2, term_rx2) = watch::channel(false);
+        let prep_rx2 = motor2.observar_preparacao_pronta();
+
+        let motor_conn2 = motor2.clone();
+        let conn_task2 = tokio::spawn(async move {
+            conduzir_conexao_com_observadores(
+                &motor_conn2,
+                &format!("ws://127.0.0.1:{porta2}/motor/tunel"),
+                ws_cliente2,
+                &mut parar_rx2,
+                claude_rx2,
+                term_rx2,
+                prep_rx2,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        crate::motor::tests::preparar_terminal_teste(&pastas2);
+        let _ = term_tx2.send(true);
+
+        let (p1, p2, ws_srv2) = servidor2.await.unwrap();
+        let t1 = match p1 {
+            Message::Text(t) => t,
+            outro => panic!("esperava texto WS no primeiro Ola, veio {outro:?}"),
+        };
+        let t2 = match p2 {
+            Message::Text(t) => t,
+            outro => panic!("esperava texto WS no segundo Ola, veio {outro:?}"),
+        };
+        let m1: MensagemDoComputador = serde_json::from_str(t1.as_str()).unwrap();
+        let m2: MensagemDoComputador = serde_json::from_str(t2.as_str()).unwrap();
+        match m1 {
+            MensagemDoComputador::Ola { claude, .. } => assert!(!claude.pronto),
+            outro => panic!("esperava Ola inicial, veio {outro:?}"),
+        }
+        match m2 {
+            MensagemDoComputador::Ola { claude, .. } => assert!(claude.pronto),
+            outro => panic!("esperava Ola após terminal ficar pronto, veio {outro:?}"),
+        }
+
+        let _ = parar_tx2.send(true);
+        drop(ws_srv2);
+        let _ = conn_task2.await;
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[tokio::test]
+    async fn erro_de_proxy_apos_cinco_falhas_consecutivas() {
+        assert!(!parse_proxy_registry_values(Some(0), Some("127.0.0.1:8080"), None));
+        assert!(parse_proxy_registry_values(Some(1), Some("127.0.0.1:8080"), None));
+        assert!(!parse_proxy_registry_values(Some(1), Some("   "), None));
+        assert!(parse_proxy_registry_values(
+            Some(0),
+            None,
+            Some("http://proxy.local/wpad.dat")
+        ));
+        let _ = sistema_tem_proxy_configurado();
+
+        assert_ne!(
+            mensagem_erro_conexao(4, "recusado", || true),
+            MSG_PROXY_SISTEMA
+        );
+        assert_ne!(
+            mensagem_erro_conexao(5, "recusado", || false),
+            MSG_PROXY_SISTEMA
+        );
+        assert_eq!(
+            mensagem_erro_conexao(5, "recusado", || true),
+            MSG_PROXY_SISTEMA
+        );
+
+        // Testa 5 falhas consecutivas reais no laço com proxy configurado.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let porta = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let base = std::env::temp_dir().join(format!(
+            "haxys_tunel_proxy_5_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let pastas = crate::motor::pastas::Pastas::de_base(base.clone());
+        pastas.criar_todas().unwrap();
+
+        let motor = Motor::de_teste(pastas.clone(), Err("teste".into()));
+        motor.guardar_token_atual("tok_1").unwrap();
+        crate::motor::cofre::gravar_pareamento(
+            &pastas.dados,
+            &crate::motor::cofre::Pareamento {
+                computador_id: "cmp_1".into(),
+                url: format!("http://127.0.0.1:{porta}"),
+            },
+        )
+        .unwrap();
+
+        let (parar_tx, parar_rx) = watch::channel(false);
+        let motor_laco = motor.clone();
+        let laco = tokio::spawn(async move {
+            executar_laco_com(
+                motor_laco,
+                parar_rx,
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+                || true,
+            )
+            .await;
+        });
+
+        let inicio = std::time::Instant::now();
+        loop {
+            if motor.estado().await.erro.as_deref() == Some(MSG_PROXY_SISTEMA) {
+                break;
+            }
+            if inicio.elapsed() > Duration::from_secs(20) {
+                panic!(
+                    "esperava mensagem de proxy após 5 falhas consecutivas, veio: {:?}",
+                    motor.estado().await.erro
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = parar_tx.send(true);
+        let _ = laco.await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }

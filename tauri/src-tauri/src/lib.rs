@@ -264,23 +264,27 @@ pub fn run() {
 
             jarvis::iniciar(app.handle());
 
-            match motor::Motor::iniciar(app.handle().clone()) {
-                Ok(motor) => {
-                    app.manage(motor.clone());
-                    log_info!("motor: inicializado");
-                    tauri::async_runtime::spawn(async move {
-                        motor.iniciar_se_pareado().await;
-                    });
-                }
-                Err(e) => {
-                    log_warn!("motor: falha ao inicializar: {e}");
-                }
-            }
+            let motor = motor::Motor::iniciar(app.handle().clone());
+            app.manage(motor.clone());
+            log_info!("motor: inicializado");
+            tauri::async_runtime::spawn(async move {
+                motor.iniciar_se_pareado().await;
+            });
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, evento| {
+            if matches!(
+                evento,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                if let Some(motor) = app.try_state::<motor::Motor>() {
+                    tauri::async_runtime::block_on(motor.encerrar());
+                }
+            }
+        });
 }
 
 fn aceleracao_desligada_no_disco() -> bool {

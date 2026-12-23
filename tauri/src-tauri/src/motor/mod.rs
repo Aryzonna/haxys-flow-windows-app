@@ -13,6 +13,7 @@ pub mod protocolo;
 pub mod terminal;
 pub mod tunel;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,6 +24,8 @@ use tokio::sync::{watch, Mutex as AsyncMutex, RwLock};
 use pastas::Pastas;
 
 const TIMEOUT_PARADA_LACO: Duration = Duration::from_secs(5);
+const TIMEOUT_ENCERRAR: Duration = Duration::from_secs(8);
+const INTERVALO_RETENTATIVA_PREPARACAO: Duration = Duration::from_secs(10 * 60);
 
 /// Estado do binário do Claude gerenciado pelo app (`EstadoDoMotorNoApp.claude` no contrato).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -53,22 +56,43 @@ struct ControleDoLaco {
     tarefa: tokio::task::JoinHandle<()>,
 }
 
+struct GuardaAbortarTarefa(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for GuardaAbortarTarefa {
+    fn drop(&mut self) {
+        if let Some(tarefa) = self.0.take() {
+            tarefa.abort();
+        }
+    }
+}
+
 struct MotorInterno {
     #[cfg(not(test))]
     app: AppHandle<Wry>,
     #[cfg(test)]
     app: Option<AppHandle<Wry>>,
     pastas: Pastas,
+    pastas_validas: bool,
     isolamento: std::sync::RwLock<Arc<Result<isolamento::Isolamento, String>>>,
+    erro_preparacao: std::sync::RwLock<Option<String>>,
+    preparacao_pronta_tx: watch::Sender<bool>,
     estado: RwLock<EstadoDoMotorNoApp>,
     claude_download: claude::CoordenadorDeDownload,
     laco: AsyncMutex<Option<ControleDoLaco>>,
+    retentativa_preparacao: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     operacao_pareamento: AsyncMutex<()>,
     gerenciador_processos: std::sync::Mutex<Option<processos::GerenciadorDeProcessos>>,
+    encerrar_tx: watch::Sender<bool>,
+    encerrado: AtomicBool,
+    trava_encerrar: AsyncMutex<()>,
     #[cfg(test)]
     em_teste: bool,
     #[cfg(test)]
     token_teste: std::sync::Mutex<Option<String>>,
+    #[cfg(test)]
+    nomes_isolamento_teste: Option<Vec<String>>,
+    #[cfg(test)]
+    ao_matar_todos_teste: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Handle clonável do motor compartilhado entre o túnel, os comandos da ponte e os processos.
@@ -78,30 +102,48 @@ pub struct Motor {
 }
 
 impl Motor {
-    /// Inicializa pastas, migra dados antigos, prepara o isolamento AppContainer e carrega o estado inicial de pareamento sem abrir o túnel ainda.
-    pub fn iniciar(app: AppHandle<Wry>) -> Result<Self, String> {
-        let pastas = Pastas::do_app(&app)?;
-        pastas.preparar_base()?;
-        pastas.migrar_antiga();
-        pastas.criar_todas()?;
+    /// Inicializa o motor garantindo que sempre exista; erros de pasta base ou isolamento ficam em `estado.erro` com nova tentativa em `parear` e a cada 10 min.
+    pub fn iniciar(app: AppHandle<Wry>) -> Self {
+        let (pastas, pastas_validas, erro_do_app) = match Pastas::do_app(&app) {
+            Ok(p) => (p, true, None),
+            Err(e) => {
+                crate::log_warn!("motor: falha ao resolver pastas do app: {e}");
+                let fallback =
+                    Pastas::de_base(std::env::temp_dir().join("haxys-flow-motor-indisponivel"));
+                (fallback, false, Some(e))
+            }
+        };
 
-        let resultado_isolamento = isolamento::preparar(&pastas);
-        registrar_log_isolamento(&resultado_isolamento);
-        let isolamento = std::sync::RwLock::new(Arc::new(resultado_isolamento));
+        let (resultado_isolamento, erro_prep) = if let Some(erro) = erro_do_app {
+            (Err(erro.clone()), Some(erro))
+        } else {
+            preparar_e_isolar_sync(&pastas, None)
+        };
 
-        let pareamento = cofre::ler_pareamento(&pastas.dados);
-        if pareamento.is_none()
-            && (cofre::ler_token().is_some() || cofre::existe_pareamento(&pastas.dados))
-        {
-            crate::log_warn!("motor: pareamento ausente ou inválido; removendo token salvo");
-            let _ = cofre::apagar_token();
-        }
-        let tem_token = pareamento.is_some() && cofre::ler_token().is_some();
+        let (pareamento, tem_token) = if pastas_validas {
+            let pareamento = cofre::ler_pareamento(&pastas.dados);
+            if pareamento.is_none()
+                && (cofre::ler_token().is_some() || cofre::existe_pareamento(&pastas.dados))
+            {
+                crate::log_warn!(
+                    "motor: pareamento ausente ou inválido; removendo token salvo"
+                );
+                let _ = cofre::apagar_token();
+            }
+            let tem_token = pareamento.is_some() && cofre::ler_token().is_some();
+            (pareamento, tem_token)
+        } else {
+            (None, false)
+        };
         let computador_id = if tem_token {
             pareamento.map(|p| p.computador_id)
         } else {
             None
         };
+
+        let prep_ok = erro_prep.is_none() && resultado_isolamento.is_ok();
+        let (preparacao_pronta_tx, _) = watch::channel(prep_ok);
+        let (encerrar_tx, _) = watch::channel(false);
 
         let estado = EstadoDoMotorNoApp {
             pareado: tem_token,
@@ -111,28 +153,39 @@ impl Motor {
             versao_do_app: app.package_info().version.to_string(),
             claude: EstadoDoClaude::default(),
             processos: 0,
-            erro: None,
+            erro: erro_prep.clone(),
         };
 
-        Ok(Self {
+        Self {
             interno: Arc::new(MotorInterno {
                 #[cfg(not(test))]
                 app,
                 #[cfg(test)]
                 app: Some(app),
                 pastas,
-                isolamento,
+                pastas_validas,
+                isolamento: std::sync::RwLock::new(Arc::new(resultado_isolamento)),
+                erro_preparacao: std::sync::RwLock::new(erro_prep),
+                preparacao_pronta_tx,
                 estado: RwLock::new(estado),
                 claude_download: claude::CoordenadorDeDownload::default(),
                 laco: AsyncMutex::new(None),
+                retentativa_preparacao: AsyncMutex::new(None),
                 operacao_pareamento: AsyncMutex::new(()),
                 gerenciador_processos: std::sync::Mutex::new(None),
+                encerrar_tx,
+                encerrado: AtomicBool::new(false),
+                trava_encerrar: AsyncMutex::new(()),
                 #[cfg(test)]
                 em_teste: false,
                 #[cfg(test)]
                 token_teste: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                nomes_isolamento_teste: None,
+                #[cfg(test)]
+                ao_matar_todos_teste: std::sync::Mutex::new(None),
             }),
-        })
+        }
     }
 
     #[cfg(test)]
@@ -140,6 +193,9 @@ impl Motor {
         pastas: Pastas,
         isolamento: Result<isolamento::Isolamento, String>,
     ) -> Self {
+        let prep_ok = isolamento.is_ok();
+        let (preparacao_pronta_tx, _) = watch::channel(prep_ok);
+        let (encerrar_tx, _) = watch::channel(false);
         let estado = EstadoDoMotorNoApp {
             pareado: false,
             computador_id: None,
@@ -154,14 +210,68 @@ impl Motor {
             interno: Arc::new(MotorInterno {
                 app: None,
                 pastas,
+                pastas_validas: true,
                 isolamento: std::sync::RwLock::new(Arc::new(isolamento)),
+                erro_preparacao: std::sync::RwLock::new(None),
+                preparacao_pronta_tx,
                 estado: RwLock::new(estado),
                 claude_download: claude::CoordenadorDeDownload::default(),
                 laco: AsyncMutex::new(None),
+                retentativa_preparacao: AsyncMutex::new(None),
                 operacao_pareamento: AsyncMutex::new(()),
                 gerenciador_processos: std::sync::Mutex::new(None),
+                encerrar_tx,
+                encerrado: AtomicBool::new(false),
+                trava_encerrar: AsyncMutex::new(()),
                 em_teste: true,
                 token_teste: std::sync::Mutex::new(None),
+                nomes_isolamento_teste: None,
+                ao_matar_todos_teste: std::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn de_teste_com_preparacao(
+        pastas: Pastas,
+        nomes_isolamento: Option<Vec<String>>,
+    ) -> Self {
+        let (resultado_isolamento, erro_prep) =
+            preparar_e_isolar_sync(&pastas, nomes_isolamento.as_deref());
+        let prep_ok = erro_prep.is_none() && resultado_isolamento.is_ok();
+        let (preparacao_pronta_tx, _) = watch::channel(prep_ok);
+        let (encerrar_tx, _) = watch::channel(false);
+        let estado = EstadoDoMotorNoApp {
+            pareado: false,
+            computador_id: None,
+            conectado: false,
+            nome_do_computador: "PC-TESTE".into(),
+            versao_do_app: "0.3.0-test".into(),
+            claude: EstadoDoClaude::default(),
+            processos: 0,
+            erro: erro_prep.clone(),
+        };
+        Self {
+            interno: Arc::new(MotorInterno {
+                app: None,
+                pastas,
+                pastas_validas: true,
+                isolamento: std::sync::RwLock::new(Arc::new(resultado_isolamento)),
+                erro_preparacao: std::sync::RwLock::new(erro_prep),
+                preparacao_pronta_tx,
+                estado: RwLock::new(estado),
+                claude_download: claude::CoordenadorDeDownload::default(),
+                laco: AsyncMutex::new(None),
+                retentativa_preparacao: AsyncMutex::new(None),
+                operacao_pareamento: AsyncMutex::new(()),
+                gerenciador_processos: std::sync::Mutex::new(None),
+                encerrar_tx,
+                encerrado: AtomicBool::new(false),
+                trava_encerrar: AsyncMutex::new(()),
+                em_teste: true,
+                token_teste: std::sync::Mutex::new(None),
+                nomes_isolamento_teste: nomes_isolamento,
+                ao_matar_todos_teste: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -208,12 +318,55 @@ impl Motor {
             .unwrap_or_else(|e| e.into_inner()) = Arc::new(novo);
     }
 
+    pub(crate) fn erro_preparacao(&self) -> Option<String> {
+        self.interno
+            .erro_preparacao
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn definir_erro_preparacao(&self, erro: Option<String>) {
+        *self
+            .interno
+            .erro_preparacao
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = erro;
+    }
+
+    pub(crate) fn observar_preparacao_pronta(&self) -> watch::Receiver<bool> {
+        self.interno.preparacao_pronta_tx.subscribe()
+    }
+
     pub(crate) fn pronto_geral_ok(&self) -> bool {
-        terminal::pronto(&self.interno.pastas) && self.isolamento_ok()
+        terminal::pronto(&self.interno.pastas)
+            && self.isolamento_ok()
+            && self.erro_preparacao().is_none()
+    }
+
+    fn ultimo_erro_de_preparo_local(&self) -> Option<String> {
+        if let Some(err_claude) = self.interno.claude_download.ultimo_erro() {
+            return Some(err_claude);
+        }
+        if !terminal::pronto(&self.interno.pastas) {
+            if let Some(err_term) = terminal::ultimo_erro() {
+                return Some(err_term);
+            }
+        }
+        None
     }
 
     pub async fn estado(&self) -> EstadoDoMotorNoApp {
-        self.interno.estado.read().await.clone()
+        let mut estado = self.interno.estado.read().await.clone();
+        estado.claude.pronto = estado.claude.pronto && self.pronto_geral_ok();
+        if estado.erro.is_none() {
+            if let Some(err_prep) = self.erro_preparacao() {
+                estado.erro = Some(err_prep);
+            } else if !estado.claude.pronto {
+                estado.erro = self.ultimo_erro_de_preparo_local();
+            }
+        }
+        estado
     }
 
     pub async fn definir_erro(&self, erro: impl Into<String>) {
@@ -221,7 +374,7 @@ impl Motor {
     }
 
     pub async fn limpar_erro(&self) {
-        self.interno.estado.write().await.erro = None;
+        self.interno.estado.write().await.erro = self.erro_preparacao();
     }
 
     pub async fn definir_claude(&self, mut claude: EstadoDoClaude) {
@@ -242,16 +395,30 @@ impl Motor {
         conectado: bool,
         erro: Option<Option<String>>,
     ) {
+        let erro_prep = self.erro_preparacao();
         let mut estado = self.interno.estado.write().await;
         estado.conectado = conectado;
         if let Some(novo_erro) = erro {
-            estado.erro = novo_erro;
+            estado.erro = erro_prep.or(novo_erro);
         }
     }
 
     /// Inicia o laço do túnel se houver pareamento válido e token salvos.
     pub async fn iniciar_se_pareado(&self) {
         let _guarda = self.interno.operacao_pareamento.lock().await;
+        if self.erro_preparacao().is_some() {
+            self.iniciar_retentativa_preparacao(INTERVALO_RETENTATIVA_PREPARACAO)
+                .await;
+        }
+        if !self.interno.pastas_validas {
+            let mut estado = self.interno.estado.write().await;
+            estado.pareado = false;
+            estado.computador_id = None;
+            estado.conectado = false;
+            estado.erro = self.erro_preparacao();
+            return;
+        }
+
         let pareamento = cofre::ler_pareamento(&self.interno.pastas.dados);
         if pareamento.is_none()
             && (self.ler_token_atual().is_some()
@@ -269,7 +436,7 @@ impl Motor {
                 let mut estado = self.interno.estado.write().await;
                 estado.pareado = true;
                 estado.computador_id = Some(p.computador_id.clone());
-                estado.erro = None;
+                estado.erro = self.erro_preparacao();
             }
             crate::log_info!(
                 "motor: pareamento encontrado (computador {}); iniciando túnel",
@@ -281,6 +448,7 @@ impl Motor {
             estado.pareado = false;
             estado.computador_id = None;
             estado.conectado = false;
+            estado.erro = self.erro_preparacao();
             crate::log_info!("motor: não pareado; túnel inativo");
         }
     }
@@ -304,15 +472,26 @@ impl Motor {
         let _ = tunel::url_do_tunel_permitida(&url)?;
 
         let _guarda = self.interno.operacao_pareamento.lock().await;
-        self.parar_laco_interno().await;
+        self.parar_laco_e_matar().await;
 
-        if !pastas_completas(&self.interno.pastas) || !self.isolamento_ok() {
-            self.interno.pastas.preparar_base()?;
-            self.interno.pastas.migrar_antiga();
-            self.interno.pastas.criar_todas()?;
-            let resultado_isolamento = isolamento::preparar(&self.interno.pastas);
-            registrar_log_isolamento(&resultado_isolamento);
-            self.definir_isolamento(resultado_isolamento);
+        if !self.interno.pastas_validas {
+            return Err(self
+                .erro_preparacao()
+                .unwrap_or_else(|| "Falha ao resolver pastas do motor.".into()));
+        }
+
+        if !pastas_completas(&self.interno.pastas)
+            || !self.isolamento_ok()
+            || self.erro_preparacao().is_some()
+        {
+            if let Err(e) = self
+                .preparar_e_isolar_ou_agendar(INTERVALO_RETENTATIVA_PREPARACAO)
+                .await
+            {
+                if !pastas_completas(&self.interno.pastas) {
+                    return Err(e);
+                }
+            }
         }
 
         self.guardar_token_atual(&token)?;
@@ -328,7 +507,7 @@ impl Motor {
             estado.computador_id = Some(computador_id.clone());
             estado.conectado = false;
             estado.processos = 0;
-            estado.erro = None;
+            estado.erro = self.erro_preparacao();
         }
 
         crate::log_info!("motor: computador {computador_id} pareado; iniciando túnel");
@@ -339,8 +518,8 @@ impl Motor {
     /// Para o laço, encerra os processos, remove token/pareamento/perfis AppContainer e apaga processos, trabalho e plugins.
     pub async fn desparear(&self) -> Result<(), String> {
         let _guarda = self.interno.operacao_pareamento.lock().await;
-        self.parar_laco_interno().await;
-        self.matar_processos_ativos().await;
+        self.parar_laco_e_matar().await;
+        self.interno.claude_download.cancelar();
 
         let resultado = self.limpar_dados_e_pastas().await;
         {
@@ -350,7 +529,7 @@ impl Motor {
             estado.conectado = false;
             estado.claude = EstadoDoClaude::default();
             estado.processos = 0;
-            estado.erro = None;
+            estado.erro = self.erro_preparacao();
         }
         resultado?;
         crate::log_info!("motor: computador despareado");
@@ -371,8 +550,170 @@ impl Motor {
         estado.erro = Some(mensagem.to_string());
     }
 
+    /// Encerra o motor no fechamento ou atualização do app (prazo máximo de 8 s): mata agentes, encerra vagas e apaga `processos/*`.
+    pub async fn encerrar(&self) {
+        self.encerrar_com_prazo(TIMEOUT_ENCERRAR).await;
+    }
+
+    pub(crate) async fn encerrar_com_prazo(&self, prazo: Duration) {
+        let _trava = self.interno.trava_encerrar.lock().await;
+        if self.interno.encerrado.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        crate::log_info!("motor: encerrando (prazo {} s)", prazo.as_secs());
+
+        let _ = self.interno.encerrar_tx.send(true);
+        self.interno.claude_download.cancelar();
+        if !self.em_teste() {
+            claude::cancelar();
+            terminal::cancelar();
+        }
+
+        if let Some(tarefa_ret) = self.interno.retentativa_preparacao.lock().await.take() {
+            tarefa_ret.abort();
+        }
+
+        let prazo_parada = prazo.saturating_sub(Duration::from_millis(500));
+        let prazo_ativo = if prazo_parada.is_zero() {
+            prazo
+        } else {
+            prazo_parada
+        };
+
+        let resultado = tokio::time::timeout(prazo_ativo, async {
+            self.parar_laco_e_matar().await;
+        })
+        .await;
+
+        if resultado.is_err() {
+            crate::log_warn!(
+                "motor: prazo de {} s esgotado ao encerrar; abortando laço e limpando sobras",
+                prazo.as_secs()
+            );
+            if let Some(controle) = self.interno.laco.lock().await.take() {
+                let _ = controle.parar.send(true);
+                controle.tarefa.abort();
+            }
+            self.limpar_gerenciador();
+        }
+
+        self.limpar_processos_e_vagas_no_encerramento().await;
+        self.definir_isolamento(Err("motor encerrado".into()));
+        {
+            let mut estado = self.interno.estado.write().await;
+            estado.conectado = false;
+            estado.processos = 0;
+        }
+        crate::log_info!("motor: encerramento concluído");
+    }
+
+    async fn limpar_processos_e_vagas_no_encerramento(&self) {
+        let pasta_processos = self.interno.pastas.processos.clone();
+        let em_teste = self.em_teste();
+        let _ = tokio::task::spawn_blocking(move || {
+            apagar_conteudo_processos(&pasta_processos);
+            if !em_teste {
+                if let Err(e) = remover_perfis_appcontainer() {
+                    crate::log_warn!("motor: falha ao encerrar vagas AppContainer: {e}");
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn preparar_e_isolar_ou_agendar(&self, intervalo_retentativa: Duration) -> Result<(), String> {
+        let res = self.preparar_e_isolar_sem_agendar().await;
+        if res.is_err() {
+            self.iniciar_retentativa_preparacao(intervalo_retentativa)
+                .await;
+        }
+        res
+    }
+
+    async fn preparar_e_isolar_sem_agendar(&self) -> Result<(), String> {
+        if !self.interno.pastas_validas {
+            return Err(self
+                .erro_preparacao()
+                .unwrap_or_else(|| "Falha ao resolver pastas do motor.".into()));
+        }
+        let anterior_prep_erro = self.erro_preparacao();
+        let pastas = self.interno.pastas.clone();
+        #[cfg(test)]
+        let nomes_teste = self.interno.nomes_isolamento_teste.clone();
+        #[cfg(not(test))]
+        let nomes_teste: Option<Vec<String>> = None;
+
+        let (res_iso, erro_prep) = tokio::task::spawn_blocking(move || {
+            preparar_e_isolar_sync(&pastas, nomes_teste.as_deref())
+        })
+        .await
+        .map_err(|e| format!("falha interna ao preparar motor: {e}"))?;
+
+        let sucesso = erro_prep.is_none() && res_iso.is_ok();
+        self.definir_isolamento(res_iso);
+        self.definir_erro_preparacao(erro_prep.clone());
+        let _ = self.interno.preparacao_pronta_tx.send(sucesso);
+
+        if let Some(ref e) = erro_prep {
+            self.interno.estado.write().await.erro = Some(e.clone());
+            Err(e.clone())
+        } else {
+            {
+                let mut estado = self.interno.estado.write().await;
+                if estado.erro == anterior_prep_erro {
+                    estado.erro = None;
+                }
+            }
+            self.reavaliar_claude_pronto().await;
+            Ok(())
+        }
+    }
+
+    async fn iniciar_retentativa_preparacao(&self, intervalo: Duration) {
+        if *self.interno.encerrar_tx.borrow() || self.interno.encerrado.load(Ordering::SeqCst) {
+            return;
+        }
+        if !self.interno.pastas_validas || self.erro_preparacao().is_none() {
+            return;
+        }
+
+        let mut guarda = self.interno.retentativa_preparacao.lock().await;
+        if let Some(ref tarefa) = *guarda {
+            if !tarefa.is_finished() {
+                return;
+            }
+        }
+
+        let motor = self.clone();
+        let mut encerrar_rx = self.interno.encerrar_tx.subscribe();
+        let tarefa = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = esperar_sinal_verdadeiro(&mut encerrar_rx) => break,
+                    _ = tokio::time::sleep(intervalo) => {}
+                }
+                if *encerrar_rx.borrow() || motor.interno.encerrado.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _op = motor.interno.operacao_pareamento.lock().await;
+                if *encerrar_rx.borrow() || motor.interno.encerrado.load(Ordering::SeqCst) {
+                    break;
+                }
+                if motor.erro_preparacao().is_none() && motor.isolamento_ok() {
+                    break;
+                }
+                if motor.preparar_e_isolar_sem_agendar().await.is_ok() {
+                    crate::log_info!("motor: preparação/isolamento recuperados em nova tentativa");
+                    break;
+                }
+            }
+        });
+        *guarda = Some(tarefa);
+    }
+
     async fn iniciar_laco_interno(&self) {
-        self.parar_laco_interno().await;
+        self.parar_laco_e_matar().await;
         let (parar, parar_rx) = watch::channel(false);
         let motor_clone = self.clone();
         let tarefa = tokio::spawn(async move {
@@ -381,25 +722,80 @@ impl Motor {
         *self.interno.laco.lock().await = Some(ControleDoLaco { parar, tarefa });
     }
 
-    async fn parar_laco_interno(&self) {
-        let controle = { self.interno.laco.lock().await.take() };
-        if let Some(mut controle) = controle {
-            let _ = controle.parar.send(true);
-            match tokio::time::timeout(TIMEOUT_PARADA_LACO, &mut controle.tarefa).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    crate::log_warn!("motor: falha ao aguardar encerramento do túnel: {e}");
-                }
-                Err(_) => {
-                    crate::log_warn!(
-                        "motor: prazo de {} s esgotado ao parar túnel; abortando tarefa",
-                        TIMEOUT_PARADA_LACO.as_secs()
-                    );
-                    controle.tarefa.abort();
-                    let _ = controle.tarefa.await;
-                }
+    async fn parar_laco_e_matar(&self) {
+        let ger_antes = self.obter_gerenciador();
+        if let Some(ref ger) = ger_antes {
+            self.matar_no_gerenciador(ger).await;
+        }
+        let abortado = self.parar_laco_interno().await;
+        if abortado {
+            if let Some(ger_atual) = self.obter_gerenciador() {
+                self.matar_no_gerenciador(&ger_atual).await;
+            }
+            if let Some(ref ger) = ger_antes {
+                self.matar_no_gerenciador(ger).await;
             }
         }
+        self.limpar_gerenciador();
+    }
+
+    async fn matar_no_gerenciador(&self, ger: &processos::GerenciadorDeProcessos) {
+        #[cfg(test)]
+        {
+            let hook = self
+                .interno
+                .ao_matar_todos_teste
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cb) = hook {
+                cb();
+            }
+        }
+        ger.matar_todos().await;
+    }
+
+    async fn parar_laco_interno(&self) -> bool {
+        let controle = { self.interno.laco.lock().await.take() };
+        let Some(controle) = controle else {
+            return false;
+        };
+        let _ = controle.parar.send(true);
+        let mut guarda = GuardaAbortarTarefa(Some(controle.tarefa));
+        let res = {
+            let tarefa = guarda.0.as_mut().expect("tarefa presente");
+            tokio::time::timeout(TIMEOUT_PARADA_LACO, tarefa).await
+        };
+        match res {
+            Ok(Ok(())) => {
+                guarda.0.take();
+                false
+            }
+            Ok(Err(e)) => {
+                guarda.0.take();
+                crate::log_warn!("motor: falha ao aguardar encerramento do túnel: {e}");
+                false
+            }
+            Err(_) => {
+                crate::log_warn!(
+                    "motor: prazo de {} s esgotado ao parar túnel; abortando tarefa",
+                    TIMEOUT_PARADA_LACO.as_secs()
+                );
+                if let Some(tarefa) = guarda.0.take() {
+                    tarefa.abort();
+                    let _ = tarefa.await;
+                }
+                true
+            }
+        }
+    }
+
+    pub(crate) fn obter_gerenciador(&self) -> Option<processos::GerenciadorDeProcessos> {
+        self.interno
+            .gerenciador_processos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn registrar_gerenciador(&self, ger: &processos::GerenciadorDeProcessos) {
@@ -540,15 +936,17 @@ impl Motor {
         erro: Option<Option<String>>,
     ) {
         claude.pronto = claude.pronto && self.pronto_geral_ok();
+        let erro_prep = self.erro_preparacao();
         let mut estado = self.interno.estado.write().await;
         estado.claude = claude;
         if let Some(novo_erro) = erro {
-            estado.erro = novo_erro;
+            estado.erro = erro_prep.or(novo_erro);
         }
     }
 
     pub(crate) async fn reavaliar_claude_pronto(&self) {
         let pronto_geral = self.pronto_geral_ok();
+        let erro_prep = self.erro_preparacao();
         let mut estado = self.interno.estado.write().await;
         let claude_ok = estado
             .claude
@@ -556,6 +954,56 @@ impl Motor {
             .as_deref()
             .is_some_and(|v| claude::pronto(&self.interno.pastas, v));
         estado.claude.pronto = claude_ok && pronto_geral;
+        if estado.claude.pronto && erro_prep.is_none() && estado.conectado {
+            estado.erro = None;
+        }
+    }
+}
+
+fn preparar_e_isolar_sync(
+    pastas: &Pastas,
+    nomes_teste: Option<&[String]>,
+) -> (Result<isolamento::Isolamento, String>, Option<String>) {
+    if let Err(e) = pastas.preparar_base() {
+        crate::log_warn!("motor: falha ao preparar pasta base: {e}");
+        return (Err(e.clone()), Some(e));
+    }
+    pastas.migrar_antiga();
+    if let Err(e) = pastas.criar_todas() {
+        crate::log_warn!("motor: falha ao criar pastas do motor: {e}");
+        return (Err(e.clone()), Some(e));
+    }
+    let resultado_isolamento = match nomes_teste {
+        Some(nomes) => {
+            let refs: Vec<&str> = nomes.iter().map(String::as_str).collect();
+            isolamento::preparar_com_nomes(&refs, pastas)
+        }
+        None => isolamento::preparar(pastas),
+    };
+    registrar_log_isolamento(&resultado_isolamento);
+    let erro = resultado_isolamento.as_ref().err().cloned();
+    (resultado_isolamento, erro)
+}
+
+fn apagar_conteudo_processos(pasta_processos: &std::path::Path) {
+    let Ok(entradas) = std::fs::read_dir(pasta_processos) else {
+        return;
+    };
+    for entrada in entradas.flatten() {
+        if let Err(e) = pastas::remover_sem_seguir_links(&entrada.path()) {
+            crate::log_warn!(
+                "motor: falha ao apagar sobra de processo '{}': {e}",
+                entrada.path().display()
+            );
+        }
+    }
+}
+
+async fn esperar_sinal_verdadeiro(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
     }
 }
 
@@ -924,6 +1372,217 @@ mod tests {
         assert!(inicio.elapsed() >= Duration::from_secs(4));
         assert!(inicio.elapsed() < Duration::from_secs(8));
         assert!(motor.interno.laco.lock().await.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn desparear_com_abertura_presa_mata_os_outros() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let base = std::env::temp_dir().join(format!(
+            "haxys_motor_desparear_presa_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let pastas = Pastas::de_base(base.clone());
+        pastas.criar_todas().unwrap();
+
+        let motor = Motor::de_teste(pastas.clone(), Err("teste".into()));
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let ger = processos::GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            motor.isolamento(),
+            tx,
+            "wss://flow2.haxys.com.br/motor/tunel".into(),
+        );
+        motor.registrar_gerenciador(&ger);
+
+        let inicio = std::time::Instant::now();
+        let chamadas = Arc::new(AtomicUsize::new(0));
+        let tempos = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        {
+            let chamadas_c = Arc::clone(&chamadas);
+            let tempos_c = Arc::clone(&tempos);
+            *motor.interno.ao_matar_todos_teste.lock().unwrap() = Some(Arc::new(move || {
+                chamadas_c.fetch_add(1, Ordering::SeqCst);
+                tempos_c.lock().unwrap().push(inicio.elapsed());
+            }));
+        }
+
+        struct GuardaTeste<'a>(&'a Motor);
+        impl Drop for GuardaTeste<'_> {
+            fn drop(&mut self) {
+                self.0.limpar_gerenciador();
+            }
+        }
+
+        let (parar, _parar_rx) = watch::channel(false);
+        let motor_laco = motor.clone();
+        let tarefa = tokio::spawn(async move {
+            let _guarda = GuardaTeste(&motor_laco);
+            futures_util::future::pending::<()>().await;
+        });
+        *motor.interno.laco.lock().await = Some(ControleDoLaco { parar, tarefa });
+
+        motor.desparear().await.unwrap();
+
+        assert_eq!(
+            chamadas.load(Ordering::SeqCst),
+            2,
+            "deve matar antes de parar o laço e novamente após abortar o laço preso"
+        );
+        let instantes = tempos.lock().unwrap().clone();
+        assert!(
+            instantes[0] < Duration::from_secs(1),
+            "primeira chamada deve ocorrer antes do timeout do laço ({:?})",
+            instantes[0]
+        );
+        assert!(
+            instantes[1] >= Duration::from_secs(4),
+            "segunda chamada deve ocorrer após aborto do laço preso ({:?})",
+            instantes[1]
+        );
+        assert!(motor.obter_gerenciador().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn erro_real_chega_ao_estado_e_nova_tentativa_recupera() {
+        let base = std::env::temp_dir().join(format!(
+            "haxys_motor_erro_recupera_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::write(&base, b"arquivo-bloqueando-pasta-base").unwrap();
+
+        let pastas = Pastas::de_base(base.clone());
+        let nome_iso = format!("HaxysFlow.TRec.{}", std::process::id());
+        let motor = Motor::de_teste_com_preparacao(pastas.clone(), Some(vec![nome_iso.clone()]));
+
+        let estado_inicial = motor.estado().await;
+        assert!(
+            estado_inicial.erro.is_some(),
+            "erro real de preparar_base deve chegar ao estado"
+        );
+        assert!(!motor.pronto_geral_ok());
+
+        motor
+            .atualizar_claude_e_erro(
+                EstadoDoClaude {
+                    versao: Some("2.1.332".into()),
+                    pronto: true,
+                    baixando: false,
+                    progresso: None,
+                },
+                Some(None),
+            )
+            .await;
+        let estado_com_claude = motor.estado().await;
+        assert!(
+            !estado_com_claude.claude.pronto,
+            "nunca deve anunciar pronto quando preparação falhou"
+        );
+        assert!(
+            estado_com_claude.erro.is_some(),
+            "erro de preparação não pode ser apagado"
+        );
+
+        let mut pronta_rx = motor.observar_preparacao_pronta();
+        assert!(!*pronta_rx.borrow_and_update());
+
+        std::fs::remove_file(&base).unwrap();
+        motor
+            .iniciar_retentativa_preparacao(Duration::from_millis(30))
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), pronta_rx.wait_for(|&ok| ok))
+            .await
+            .expect("nova tentativa periódica deveria recuperar preparação")
+            .unwrap();
+
+        assert!(motor.isolamento_ok());
+        assert!(motor.erro_preparacao().is_none());
+        assert_eq!(motor.estado().await.erro, None);
+        motor.encerrar().await;
+
+        // Também recupera em `parear` após falha inicial.
+        let base2 = std::env::temp_dir().join(format!(
+            "haxys_motor_parear_recupera_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base2);
+        std::fs::write(&base2, b"bloqueio").unwrap();
+        let pastas2 = Pastas::de_base(base2.clone());
+        let nome_iso2 = format!("HaxysFlow.TRecParear.{}", std::process::id());
+        let motor2 = Motor::de_teste_com_preparacao(pastas2.clone(), Some(vec![nome_iso2]));
+        assert!(motor2.estado().await.erro.is_some());
+        assert!(motor2
+            .parear("tok_1".into(), "cmp_1".into(), "http://127.0.0.1:1".into())
+            .await
+            .is_err());
+
+        std::fs::remove_file(&base2).unwrap();
+        motor2
+            .parear("tok_1".into(), "cmp_1".into(), "http://127.0.0.1:1".into())
+            .await
+            .expect("parear deve tentar novamente e recuperar quando base for liberada");
+        assert!(motor2.isolamento_ok());
+        assert_eq!(motor2.estado().await.erro, None);
+
+        motor2.desparear().await.unwrap();
+        motor2.encerrar().await;
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&base2);
+    }
+
+    #[tokio::test]
+    async fn encerrar_limpa_processos() {
+        let base = std::env::temp_dir().join(format!(
+            "haxys_motor_encerrar_limpa_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let pastas = Pastas::de_base(base.clone());
+        pastas.criar_todas().unwrap();
+
+        let p1_cfg = pastas.processos.join("p-1").join("config");
+        let p2_perfil = pastas.processos.join("p-2").join("perfil");
+        std::fs::create_dir_all(&p1_cfg).unwrap();
+        std::fs::create_dir_all(&p2_perfil).unwrap();
+        std::fs::write(p1_cfg.join("a.txt"), b"1").unwrap();
+        std::fs::write(p2_perfil.join("b.txt"), b"2").unwrap();
+
+        let motor = Motor::de_teste(pastas.clone(), Err("teste".into()));
+        motor.definir_conectado(true).await;
+        motor.definir_processos(2).await;
+
+        let (parar, _rx) = watch::channel(false);
+        let tarefa = tokio::spawn(async {
+            futures_util::future::pending::<()>().await;
+        });
+        *motor.interno.laco.lock().await = Some(ControleDoLaco { parar, tarefa });
+
+        let inicio = std::time::Instant::now();
+        motor.encerrar_com_prazo(Duration::from_millis(250)).await;
+        assert!(
+            inicio.elapsed() < Duration::from_secs(2),
+            "encerrar_com_prazo deve respeitar o prazo estipulado"
+        );
+
+        let restantes = std::fs::read_dir(&pastas.processos)
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert!(
+            restantes.is_empty(),
+            "encerrar deve apagar processos/* (restaram: {})",
+            restantes.len()
+        );
+        let st = motor.estado().await;
+        assert!(!st.conectado);
+        assert_eq!(st.processos, 0);
+        assert!(!motor.isolamento_ok());
 
         let _ = std::fs::remove_dir_all(&base);
     }
