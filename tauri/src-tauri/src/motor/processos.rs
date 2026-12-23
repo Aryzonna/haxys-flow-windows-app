@@ -1,36 +1,52 @@
 //! Gerenciamento do ciclo de vida dos processos `claude.exe` no computador.
 //!
 //! Recebe mensagens de processo vindas do túnel (`MensagemParaOComputador`), materializa
-//! arquivos de sessão e plugins em `<motor>/sessoes` e `<motor>/plugins`, aplica a política de
-//! isolamento (`politica`) e encaminha `stdout`/`stderr`/`aberto`/`saiu`/`falha` pelo canal.
+//! arquivos de sessão e plugins em `<motor>/processos/<id>/config` e `<motor>/plugins`, aplica a
+//! política de isolamento (`politica` e `isolamento`) e encaminha `stdout`/`stderr`/`aberto`/`saiu`/`falha` pelo canal.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, watch, Mutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 
 use super::claude;
-use super::isolamento::{Isolamento, ProcessoIsolado};
-use super::pastas::{self, CwdSeguro, Pastas};
+use super::isolamento::{Isolamento, ProcessoIsolado, Vaga};
+use super::pastas::{self, CwdSeguro, Pastas, PastasDoProcesso};
 use super::politica::{self, Marcadores};
 use super::protocolo::{
     self, ItemDoCwd, MensagemDoComputador, MensagemParaOComputador, ModoArquivoDoCwd,
     MotivoDaFalhaNoComputador, SinalDeMorte,
 };
+use super::terminal;
 
 /// Limite máximo simultâneo de processos `claude.exe` abertos pelo túnel.
 pub const MAX_PROCESSOS: u32 = 3;
 
 const PRAZO_SIGTERM: Duration = Duration::from_secs(3);
-const PRAZO_MATAR_TODOS: Duration = Duration::from_secs(5);
+const PRAZO_LEITORES_SAIDA: Duration = Duration::from_secs(5);
+const PRAZO_MATAR_TODOS: Duration = Duration::from_secs(10);
 const LIMITE_FILA_PENDENTE: usize = 1024;
+const MAX_IDS_FILA_PENDENTE: usize = 8;
+const MAX_BYTES_FILA_PENDENTE: usize = 32 * 1024 * 1024;
+const MAX_UPLOADS_POR_PROCESSO: usize = 4;
+const MAX_LEITURAS_POR_PROCESSO: usize = 4;
+const MAX_LISTAGENS_POR_PROCESSO: usize = 4;
+const TETO_LINHA_STDOUT_BYTES: usize = 15 * 1024 * 1024;
+const TETO_LINHA_STDERR_BYTES: usize = 64 * 1024;
+const TETO_ARQUIVO_PROCESSO_BYTES: u64 = 256 * 1024 * 1024;
+const TETO_PLUGIN_HASH_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PLUGINS_EM_MONTAGEM: usize = 20;
+const MAX_LEN_PROCESSO_ID: usize = 64;
 const LIMITE_HISTORICO_ENCERRADOS: usize = 128;
+
+const REGRA_FIREWALL_AGENTE: &str = "Haxys Flow - agente isolado";
+const TTL_CACHE_FIREWALL: Duration = Duration::from_secs(10 * 60);
 
 enum ItemDeStdin {
     Dados(String),
@@ -40,6 +56,7 @@ enum ItemDeStdin {
 enum ComandoMorte {
     Term,
     Kill,
+    MatarComMotivo(String),
 }
 
 struct PedidoArquivoCwd {
@@ -56,6 +73,8 @@ struct PedidoArquivoCwd {
 struct EstadoTransferenciasProcesso {
     cancelado: watch::Sender<bool>,
     uploads: Mutex<HashMap<String, mpsc::UnboundedSender<PedidoArquivoCwd>>>,
+    leituras_semaforo: Arc<Semaphore>,
+    listagens_semaforo: Arc<Semaphore>,
     tarefas: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -65,6 +84,8 @@ impl EstadoTransferenciasProcesso {
         Arc::new(Self {
             cancelado,
             uploads: Mutex::new(HashMap::new()),
+            leituras_semaforo: Arc::new(Semaphore::new(MAX_LEITURAS_POR_PROCESSO)),
+            listagens_semaforo: Arc::new(Semaphore::new(MAX_LISTAGENS_POR_PROCESSO)),
             tarefas: Mutex::new(Vec::new()),
         })
     }
@@ -94,16 +115,106 @@ impl EstadoTransferenciasProcesso {
 struct ProcessoAtivo {
     stdin_tx: mpsc::UnboundedSender<ItemDeStdin>,
     morte_tx: mpsc::UnboundedSender<ComandoMorte>,
-    encerrado: Arc<Notify>,
+    encerrado: watch::Receiver<bool>,
     cwd_seguro: Arc<CwdSeguro>,
     transferencias: Arc<EstadoTransferenciasProcesso>,
 }
 
+#[derive(Default)]
+struct FilasPendentes {
+    por_id: HashMap<String, (Vec<ItemDeStdin>, usize)>,
+    total_bytes: usize,
+}
+
+impl FilasPendentes {
+    fn enfileirar(&mut self, processo_id: &str, item: ItemDeStdin) -> Result<(), &'static str> {
+        if !self.por_id.contains_key(processo_id) && self.por_id.len() >= MAX_IDS_FILA_PENDENTE {
+            return Err("limite de 8 ids na fila pendente de stdin excedido");
+        }
+        let item_bytes = match &item {
+            ItemDeStdin::Dados(s) => s.len(),
+            ItemDeStdin::Fechar => 0,
+        };
+        if self.total_bytes.saturating_add(item_bytes) > MAX_BYTES_FILA_PENDENTE {
+            return Err("limite de 32 MiB na fila pendente de stdin excedido");
+        }
+        let (fila, bytes_id) = self.por_id.entry(processo_id.to_string()).or_default();
+        if fila.len() >= LIMITE_FILA_PENDENTE {
+            return Err("fila pendente de stdin cheia para o processo");
+        }
+        fila.push(item);
+        *bytes_id = bytes_id.saturating_add(item_bytes);
+        self.total_bytes = self.total_bytes.saturating_add(item_bytes);
+        Ok(())
+    }
+
+    fn remover(&mut self, processo_id: &str) -> Option<Vec<ItemDeStdin>> {
+        let (fila, bytes_id) = self.por_id.remove(processo_id)?;
+        self.total_bytes = self.total_bytes.saturating_sub(bytes_id);
+        Some(fila)
+    }
+
+    fn limpar(&mut self) {
+        self.por_id.clear();
+        self.total_bytes = 0;
+    }
+}
+
+struct MontagemArquivo {
+    proxima_parte: u32,
+    partes: u32,
+    dados: Vec<u8>,
+}
+
+#[derive(Default)]
+struct MontagemPlugin {
+    total_bytes: u64,
+    parciais: HashMap<String, MontagemArquivo>,
+}
+
+struct CacheRegraFirewall {
+    ttl: Duration,
+    entrada: std::sync::Mutex<Option<(Instant, bool)>>,
+}
+
+impl CacheRegraFirewall {
+    fn novo(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entrada: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn verificar_com<F>(&self, consultar: F) -> bool
+    where
+        F: FnOnce() -> bool,
+    {
+        if let Ok(guarda) = self.entrada.lock() {
+            if let Some((instante, existe)) = *guarda {
+                if instante.elapsed() < self.ttl {
+                    return existe;
+                }
+            }
+        }
+        let existe = consultar();
+        if let Ok(mut guarda) = self.entrada.lock() {
+            *guarda = Some((Instant::now(), existe));
+        }
+        existe
+    }
+}
+
+#[cfg(test)]
+type VerificadorRedeFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 struct EstadoInterno {
     ativos: HashMap<String, ProcessoAtivo>,
     reservados: HashSet<String>,
-    filas_pendentes: HashMap<String, Vec<ItemDeStdin>>,
+    filas_pendentes: FilasPendentes,
     encerrados_recentes: VecDeque<String>,
+    bytes_arquivo_processo: HashMap<String, u64>,
+    arquivos_parciais: HashMap<(String, String), MontagemArquivo>,
+    plugins_em_montagem: HashMap<String, MontagemPlugin>,
 }
 
 /// Gerencia os processos `claude.exe`, seus arquivos temporários e o cache de plugins.
@@ -117,6 +228,9 @@ pub struct GerenciadorDeProcessos {
     estado: Arc<Mutex<EstadoInterno>>,
     plugins: Arc<std::sync::Mutex<HashMap<String, PathBuf>>>,
     contagem_tx: watch::Sender<u32>,
+    cache_firewall: Arc<CacheRegraFirewall>,
+    #[cfg(test)]
+    verificador_rede_teste: Option<VerificadorRedeFn>,
 }
 
 impl GerenciadorDeProcessos {
@@ -139,11 +253,17 @@ impl GerenciadorDeProcessos {
             estado: Arc::new(Mutex::new(EstadoInterno {
                 ativos: HashMap::new(),
                 reservados: HashSet::new(),
-                filas_pendentes: HashMap::new(),
+                filas_pendentes: FilasPendentes::default(),
                 encerrados_recentes: VecDeque::new(),
+                bytes_arquivo_processo: HashMap::new(),
+                arquivos_parciais: HashMap::new(),
+                plugins_em_montagem: HashMap::new(),
             })),
             plugins: Arc::new(std::sync::Mutex::new(plugins_iniciais)),
             contagem_tx,
+            cache_firewall: Arc::new(CacheRegraFirewall::novo(TTL_CACHE_FIREWALL)),
+            #[cfg(test)]
+            verificador_rede_teste: None,
         }
     }
 
@@ -174,10 +294,13 @@ impl GerenciadorDeProcessos {
                 processo_id,
                 caminho,
                 parte,
-                partes: _,
+                partes,
                 base64,
             } => {
-                if let Err(e) = self.tratar_arquivo(&processo_id, &caminho, parte, &base64).await {
+                if let Err(e) = self
+                    .tratar_arquivo(&processo_id, &caminho, parte, partes, &base64)
+                    .await
+                {
                     crate::log_warn!(
                         "motor/processos: falha ao gravar arquivo '{caminho}' de '{processo_id}': {e}"
                     );
@@ -187,10 +310,13 @@ impl GerenciadorDeProcessos {
                 hash,
                 caminho,
                 parte,
-                partes: _,
+                partes,
                 base64,
             } => {
-                if let Err(e) = self.tratar_plugin(&hash, &caminho, parte, &base64).await {
+                if let Err(e) = self
+                    .tratar_plugin(&hash, &caminho, parte, partes, &base64)
+                    .await
+                {
                     crate::log_warn!(
                         "motor/processos: falha ao gravar plugin '{hash}/{caminho}': {e}"
                     );
@@ -270,19 +396,22 @@ impl GerenciadorDeProcessos {
         }
     }
 
-    /// Encerra imediatamente todos os processos ativos (ex.: quando o túnel WebSocket cai).
+    /// Encerra imediatamente todos os processos ativos (ex.: quando o túnel WebSocket cai),
+    /// retornando somente após todos encerrarem ou após o prazo de 10 s.
     pub async fn matar_todos(&self) {
         let mut encerramentos = Vec::new();
         let mut transferencias = Vec::new();
 
         {
             let mut guarda = self.estado.lock().await;
-            guarda.filas_pendentes.clear();
+            guarda.filas_pendentes.limpar();
+            guarda.bytes_arquivo_processo.clear();
+            guarda.arquivos_parciais.clear();
 
             for (_id, proc_ativo) in guarda.ativos.iter() {
                 let _ = proc_ativo.stdin_tx.send(ItemDeStdin::Fechar);
                 let _ = proc_ativo.morte_tx.send(ComandoMorte::Kill);
-                encerramentos.push(Arc::clone(&proc_ativo.encerrado));
+                encerramentos.push(proc_ativo.encerrado.clone());
                 transferencias.push(Arc::clone(&proc_ativo.transferencias));
             }
         }
@@ -291,16 +420,34 @@ impl GerenciadorDeProcessos {
             t.cancelar_e_aguardar().await;
         }
 
-        if encerramentos.is_empty() {
+        let total = encerramentos.len();
+        if total == 0 {
             return;
         }
 
-        let _ = tokio::time::timeout(PRAZO_MATAR_TODOS, async {
-            for notify in encerramentos {
-                notify.notified().await;
+        crate::log_info!("motor/processos: encerrando {total} processo(s) em matar_todos");
+
+        let resultado = tokio::time::timeout(PRAZO_MATAR_TODOS, async {
+            for mut rx in encerramentos {
+                let _ = rx.wait_for(|&encerrou| encerrou).await;
             }
         })
         .await;
+
+        match resultado {
+            Ok(()) => {
+                crate::log_info!(
+                    "motor/processos: todos os {total} processo(s) encerrados em matar_todos"
+                );
+            }
+            Err(_) => {
+                let restantes = self.estado.lock().await.ativos.len();
+                crate::log_warn!(
+                    "motor/processos: prazo de {} s esgotado em matar_todos ({restantes} de {total} ainda ativo(s))",
+                    PRAZO_MATAR_TODOS.as_secs()
+                );
+            }
+        }
     }
 
     async fn tratar_arquivo(
@@ -308,11 +455,165 @@ impl GerenciadorDeProcessos {
         processo_id: &str,
         caminho: &str,
         parte: u32,
+        partes: u32,
         dados_base64: &str,
     ) -> Result<(), String> {
-        let pasta_sessao = pastas::juntar_seguro(&self.pastas.sessoes, processo_id)?;
-        let destino = pastas::juntar_seguro(&pasta_sessao, caminho)?;
-        gravar_pedaco(&destino, parte, dados_base64).await
+        validar_processo_id(processo_id)?;
+        if partes == 0 || parte >= partes {
+            return Err(format!(
+                "parte inválida para arquivo '{caminho}': {parte}/{partes}"
+            ));
+        }
+
+        let bytes = STANDARD
+            .decode(dados_base64.as_bytes())
+            .map_err(|e| format!("base64 inválido: {e}"))?;
+
+        let pastas_proc = self.pastas.para_processo(processo_id)?;
+        let config_abs = garantir_absoluto(&pastas_proc.config);
+        let processos_dir = self.pastas.processos.clone();
+        let proc_raiz = pastas_proc.raiz.clone();
+
+        {
+            let guarda = self.estado.lock().await;
+            if guarda.ativos.contains_key(processo_id)
+                || guarda.reservados.contains(processo_id)
+                || guarda.encerrados_recentes.iter().any(|id| id == processo_id)
+            {
+                return Err(format!(
+                    "quadro arquivo recebido após abertura/encerramento de '{processo_id}'"
+                ));
+            }
+            if !guarda.bytes_arquivo_processo.contains_key(processo_id)
+                && guarda.bytes_arquivo_processo.len() >= MAX_PLUGINS_EM_MONTAGEM
+            {
+                return Err("limite de processos pendentes com arquivo atingido".into());
+            }
+            let atual = guarda
+                .bytes_arquivo_processo
+                .get(processo_id)
+                .copied()
+                .unwrap_or(0);
+            let novo_total = atual
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| "estouro de tamanho de arquivo do processo".to_string())?;
+            if novo_total > TETO_ARQUIVO_PROCESSO_BYTES {
+                return Err(format!(
+                    "cota de 256 MiB de arquivo por processo excedida para '{processo_id}'"
+                ));
+            }
+        }
+
+        if parte == 0 {
+            let processos_c = processos_dir.clone();
+            let proc_raiz_c = proc_raiz.clone();
+            let config_c = config_abs.clone();
+            let caminho_c = caminho.to_string();
+            let bytes_validar = if partes == 1 { Some(bytes.clone()) } else { None };
+            tokio::task::spawn_blocking(move || {
+                verificar_pasta_sem_reparse_se_existir(&processos_c)?;
+                verificar_pasta_sem_reparse_se_existir(&proc_raiz_c)?;
+                std::fs::create_dir_all(&proc_raiz_c).map_err(|e| {
+                    format!(
+                        "falha ao criar pasta do processo '{}': {e}",
+                        proc_raiz_c.display()
+                    )
+                })?;
+                let cwd = CwdSeguro::abrir_em(&config_c)?;
+                let destino = cwd.proteger(&caminho_c, true)?;
+                if let Some(conteudo) = bytes_validar {
+                    destino.gravar(&conteudo)?;
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| format!("falha interna ao gravar arquivo: {e}"))??;
+        }
+
+        let chave = (processo_id.to_string(), caminho.to_string());
+        let dados_para_gravar = {
+            let mut guarda = self.estado.lock().await;
+            if guarda.ativos.contains_key(processo_id)
+                || guarda.reservados.contains(processo_id)
+                || guarda.encerrados_recentes.iter().any(|id| id == processo_id)
+            {
+                return Err(format!(
+                    "quadro arquivo recebido após abertura/encerramento de '{processo_id}'"
+                ));
+            }
+            let atual = guarda
+                .bytes_arquivo_processo
+                .get(processo_id)
+                .copied()
+                .unwrap_or(0);
+            let novo_total = atual
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| "estouro de tamanho de arquivo do processo".to_string())?;
+            if novo_total > TETO_ARQUIVO_PROCESSO_BYTES {
+                return Err(format!(
+                    "cota de 256 MiB de arquivo por processo excedida para '{processo_id}'"
+                ));
+            }
+
+            if partes == 1 {
+                guarda.arquivos_parciais.remove(&chave);
+                guarda
+                    .bytes_arquivo_processo
+                    .insert(processo_id.to_string(), novo_total);
+                None
+            } else if parte == 0 {
+                guarda
+                    .bytes_arquivo_processo
+                    .insert(processo_id.to_string(), novo_total);
+                guarda.arquivos_parciais.insert(
+                    chave,
+                    MontagemArquivo {
+                        proxima_parte: 1,
+                        partes,
+                        dados: bytes,
+                    },
+                );
+                None
+            } else {
+                let concluido = {
+                    let Some(montagem) = guarda.arquivos_parciais.get_mut(&chave) else {
+                        return Err(format!(
+                            "parte {parte} recebida sem parte 0 para '{caminho}'"
+                        ));
+                    };
+                    if montagem.partes != partes || montagem.proxima_parte != parte {
+                        return Err(format!(
+                            "parte fora de ordem para '{caminho}' (esperada {}/{}, recebida {parte}/{partes})",
+                            montagem.proxima_parte, montagem.partes
+                        ));
+                    }
+                    montagem.dados.extend_from_slice(&bytes);
+                    montagem.proxima_parte += 1;
+                    montagem.proxima_parte == montagem.partes
+                };
+                guarda
+                    .bytes_arquivo_processo
+                    .insert(processo_id.to_string(), novo_total);
+                if concluido {
+                    guarda.arquivos_parciais.remove(&chave).map(|m| m.dados)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(dados_completos) = dados_para_gravar {
+            let caminho_c = caminho.to_string();
+            tokio::task::spawn_blocking(move || {
+                let cwd = CwdSeguro::abrir_em(&config_abs)?;
+                let destino = cwd.proteger(&caminho_c, true)?;
+                destino.gravar(&dados_completos)
+            })
+            .await
+            .map_err(|e| format!("falha interna ao concluir arquivo: {e}"))??;
+        }
+
+        Ok(())
     }
 
     async fn tratar_plugin(
@@ -320,17 +621,162 @@ impl GerenciadorDeProcessos {
         hash: &str,
         caminho: &str,
         parte: u32,
+        partes: u32,
         dados_base64: &str,
     ) -> Result<(), String> {
         validar_hash_plugin(&self.pastas.plugins, hash)?;
+        if partes == 0 || parte >= partes {
+            return Err(format!(
+                "parte inválida para plugin '{hash}/{caminho}': {parte}/{partes}"
+            ));
+        }
+
+        let bytes = STANDARD
+            .decode(dados_base64.as_bytes())
+            .map_err(|e| format!("base64 inválido: {e}"))?;
+
         let pasta_parcial =
             pastas::juntar_seguro(&self.pastas.plugins, &format!("{hash}.parcial"))?;
-        let destino = pastas::juntar_seguro(&pasta_parcial, caminho)?;
-        gravar_pedaco(&destino, parte, dados_base64).await
+        let pasta_parcial_abs = garantir_absoluto(&pasta_parcial);
+        let plugins_dir = self.pastas.plugins.clone();
+
+        {
+            let guarda = self.estado.lock().await;
+            if !guarda.plugins_em_montagem.contains_key(hash)
+                && guarda.plugins_em_montagem.len() >= MAX_PLUGINS_EM_MONTAGEM
+            {
+                return Err(format!(
+                    "limite de {MAX_PLUGINS_EM_MONTAGEM} plugins em montagem excedido"
+                ));
+            }
+            let atual = guarda
+                .plugins_em_montagem
+                .get(hash)
+                .map(|m| m.total_bytes)
+                .unwrap_or(0);
+            let novo_total = atual
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| "estouro de tamanho do plugin".to_string())?;
+            if novo_total > TETO_PLUGIN_HASH_BYTES {
+                return Err(format!(
+                    "cota de 64 MiB por hash excedida para plugin '{hash}'"
+                ));
+            }
+        }
+
+        if parte == 0 {
+            let plugins_c = plugins_dir.clone();
+            let parcial_c = pasta_parcial_abs.clone();
+            let caminho_c = caminho.to_string();
+            let bytes_validar = if partes == 1 { Some(bytes.clone()) } else { None };
+            tokio::task::spawn_blocking(move || {
+                verificar_pasta_sem_reparse_se_existir(&plugins_c)?;
+                let cwd = CwdSeguro::abrir_em(&parcial_c)?;
+                let destino = cwd.proteger(&caminho_c, true)?;
+                if let Some(conteudo) = bytes_validar {
+                    destino.gravar(&conteudo)?;
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| format!("falha interna ao gravar plugin: {e}"))??;
+        }
+
+        let dados_para_gravar = {
+            let mut guarda = self.estado.lock().await;
+            if !guarda.plugins_em_montagem.contains_key(hash)
+                && guarda.plugins_em_montagem.len() >= MAX_PLUGINS_EM_MONTAGEM
+            {
+                return Err(format!(
+                    "limite de {MAX_PLUGINS_EM_MONTAGEM} plugins em montagem excedido"
+                ));
+            }
+            let montagem = guarda
+                .plugins_em_montagem
+                .entry(hash.to_string())
+                .or_default();
+            let novo_total = montagem
+                .total_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| "estouro de tamanho do plugin".to_string())?;
+            if novo_total > TETO_PLUGIN_HASH_BYTES {
+                return Err(format!(
+                    "cota de 64 MiB por hash excedida para plugin '{hash}'"
+                ));
+            }
+
+            if partes == 1 {
+                montagem.parciais.remove(caminho);
+                montagem.total_bytes = novo_total;
+                None
+            } else if parte == 0 {
+                montagem.total_bytes = novo_total;
+                montagem.parciais.insert(
+                    caminho.to_string(),
+                    MontagemArquivo {
+                        proxima_parte: 1,
+                        partes,
+                        dados: bytes,
+                    },
+                );
+                None
+            } else {
+                let concluido = {
+                    let Some(arq) = montagem.parciais.get_mut(caminho) else {
+                        return Err(format!(
+                            "parte {parte} recebida sem parte 0 para plugin '{hash}/{caminho}'"
+                        ));
+                    };
+                    if arq.partes != partes || arq.proxima_parte != parte {
+                        return Err(format!(
+                            "parte fora de ordem para plugin '{hash}/{caminho}' (esperada {}/{}, recebida {parte}/{partes})",
+                            arq.proxima_parte, arq.partes
+                        ));
+                    }
+                    arq.dados.extend_from_slice(&bytes);
+                    arq.proxima_parte += 1;
+                    arq.proxima_parte == arq.partes
+                };
+                montagem.total_bytes = novo_total;
+                if concluido {
+                    montagem.parciais.remove(caminho).map(|m| m.dados)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(dados_completos) = dados_para_gravar {
+            let caminho_c = caminho.to_string();
+            tokio::task::spawn_blocking(move || {
+                let cwd = CwdSeguro::abrir_em(&pasta_parcial_abs)?;
+                let destino = cwd.proteger(&caminho_c, true)?;
+                destino.gravar(&dados_completos)
+            })
+            .await
+            .map_err(|e| format!("falha interna ao concluir plugin: {e}"))??;
+        }
+
+        Ok(())
     }
 
     async fn tratar_plugin_pronto(&self, hash: &str) -> Result<(), String> {
         validar_hash_plugin(&self.pastas.plugins, hash)?;
+
+        let pendentes = {
+            let mut guarda = self.estado.lock().await;
+            guarda
+                .plugins_em_montagem
+                .remove(hash)
+                .map(|m| !m.parciais.is_empty())
+                .unwrap_or(false)
+        };
+        if pendentes {
+            return Err(format!(
+                "plugin '{hash}' possui arquivos com partes pendentes"
+            ));
+        }
+
         let pasta_parcial =
             pastas::juntar_seguro(&self.pastas.plugins, &format!("{hash}.parcial"))?;
         let pasta_final = pastas::juntar_seguro(&self.pastas.plugins, hash)?;
@@ -340,6 +786,8 @@ impl GerenciadorDeProcessos {
             .map_err(|e| format!("falha ao inspecionar '{hash}.parcial': {e}"))?;
 
         if parcial_existe {
+            verificar_pasta_sem_reparse_se_existir(&pasta_parcial)?;
+            verificar_pasta_sem_reparse_se_existir(&pasta_final)?;
             if tokio::fs::try_exists(&pasta_final).await.unwrap_or(false) {
                 tokio::fs::remove_dir_all(&pasta_final)
                     .await
@@ -358,6 +806,16 @@ impl GerenciadorDeProcessos {
         Ok(())
     }
 
+    async fn limpar_pre_abertura(&self, processo_id: &str) {
+        let mut guarda = self.estado.lock().await;
+        guarda.reservados.remove(processo_id);
+        guarda.filas_pendentes.remover(processo_id);
+        guarda.bytes_arquivo_processo.remove(processo_id);
+        guarda
+            .arquivos_parciais
+            .retain(|(id, _), _| id != processo_id);
+    }
+
     async fn tratar_abrir(
         &self,
         processo_id: String,
@@ -366,7 +824,13 @@ impl GerenciadorDeProcessos {
         env: BTreeMap<String, String>,
         cwd: String,
     ) {
-        let config_dir = match pastas::juntar_seguro(&self.pastas.sessoes, &processo_id) {
+        if let Err(e) = validar_processo_id(&processo_id) {
+            self.enviar_falha(processo_id, MotivoDaFalhaNoComputador::Politica, Some(e))
+                .await;
+            return;
+        }
+
+        let pastas_proc = match self.pastas.para_processo(&processo_id) {
             Ok(p) => p,
             Err(e) => {
                 self.enviar_falha(processo_id, MotivoDaFalhaNoComputador::Politica, Some(e))
@@ -389,9 +853,13 @@ impl GerenciadorDeProcessos {
                 return;
             }
             if guarda.ativos.len() + guarda.reservados.len() >= MAX_PROCESSOS as usize {
-                guarda.filas_pendentes.remove(&processo_id);
+                guarda.filas_pendentes.remover(&processo_id);
+                guarda.bytes_arquivo_processo.remove(&processo_id);
+                guarda
+                    .arquivos_parciais
+                    .retain(|(id, _), _| id != &processo_id);
                 drop(guarda);
-                let _ = tokio::fs::remove_dir_all(&config_dir).await;
+                let _ = pastas_proc.apagar();
                 self.enviar_falha(
                     processo_id,
                     MotivoDaFalhaNoComputador::Ocupado,
@@ -410,19 +878,39 @@ impl GerenciadorDeProcessos {
                 &args,
                 &env,
                 &cwd,
-                &config_dir,
+                pastas_proc.clone(),
             )
             .await;
 
         if let Err((motivo, detalhe)) = resultado {
-            {
-                let mut guarda = self.estado.lock().await;
-                guarda.reservados.remove(&processo_id);
-                guarda.filas_pendentes.remove(&processo_id);
+            self.limpar_pre_abertura(&processo_id).await;
+            if let Err(e) = pastas_proc.apagar() {
+                crate::log_warn!(
+                    "motor/processos: falha ao apagar pastas do processo '{processo_id}' após erro: {e}"
+                );
             }
-            let _ = tokio::fs::remove_dir_all(&config_dir).await;
             self.enviar_falha(processo_id, motivo, Some(detalhe)).await;
         }
+    }
+
+    async fn verificar_rede_para_abertura(&self) -> Result<(), (MotivoDaFalhaNoComputador, String)> {
+        #[cfg(test)]
+        if let Some(ref verificador) = self.verificador_rede_teste {
+            return verificador()
+                .map_err(|detalhe| (MotivoDaFalhaNoComputador::Politica, detalhe));
+        }
+
+        let cache = Arc::clone(&self.cache_firewall);
+        let res = tokio::task::spawn_blocking(move || verificar_rede_e_firewall(&cache))
+            .await
+            .map_err(|e| {
+                (
+                    MotivoDaFalhaNoComputador::Erro,
+                    format!("falha ao verificar política de rede: {e}"),
+                )
+            })?;
+
+        res.map_err(|detalhe| (MotivoDaFalhaNoComputador::Politica, detalhe))
     }
 
     async fn preparar_e_abrir(
@@ -432,7 +920,7 @@ impl GerenciadorDeProcessos {
         args: &[String],
         env: &BTreeMap<String, String>,
         cwd: &str,
-        config_dir: &Path,
+        pastas_proc: PastasDoProcesso,
     ) -> Result<(), (MotivoDaFalhaNoComputador, String)> {
         if !claude::pronto(&self.pastas, versao_do_claude) {
             return Err((
@@ -440,6 +928,18 @@ impl GerenciadorDeProcessos {
                 format!("Claude {versao_do_claude} não está pronto"),
             ));
         }
+
+        if !terminal::pronto(&self.pastas) {
+            return Err((
+                MotivoDaFalhaNoComputador::ClaudeAusente,
+                format!(
+                    "Terminal PowerShell {} não está pronto",
+                    terminal::VERSAO
+                ),
+            ));
+        }
+
+        self.verificar_rede_para_abertura().await?;
 
         let isolamento = match self.isolamento.as_ref() {
             Ok(iso) => iso,
@@ -451,6 +951,27 @@ impl GerenciadorDeProcessos {
             }
         };
 
+        let exe_conferido = claude::abrir_conferido(&self.pastas, versao_do_claude).map_err(|e| {
+            (
+                MotivoDaFalhaNoComputador::Erro,
+                format!("falha ao conferir claude.exe: {e}"),
+            )
+        })?;
+
+        verificar_pasta_sem_reparse_se_existir(&self.pastas.processos)
+            .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+        verificar_pasta_sem_reparse_se_existir(&pastas_proc.raiz)
+            .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+        verificar_pasta_sem_reparse_se_existir(&pastas_proc.config)
+            .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
+
+        pastas_proc.criar().map_err(|e| {
+            (
+                MotivoDaFalhaNoComputador::Erro,
+                format!("falha ao criar pastas do processo: {e}"),
+            )
+        })?;
+
         let plugins_snapshot = self
             .plugins
             .lock()
@@ -461,35 +982,46 @@ impl GerenciadorDeProcessos {
             args,
             env,
             cwd,
-            config_dir,
+            &pastas_proc,
             &self.pastas,
             &plugins_snapshot,
             &self.url_ws,
         )?;
 
-        tokio::fs::create_dir_all(config_dir)
-            .await
-            .map_err(|e| {
-                (
-                    MotivoDaFalhaNoComputador::Erro,
-                    format!("falha ao criar pasta de sessão: {e}"),
-                )
-            })?;
+        let mut vaga = isolamento.reservar().map_err(|e| {
+            (
+                MotivoDaFalhaNoComputador::Ocupado,
+                format!("falha ao reservar vaga de isolamento: {e}"),
+            )
+        })?;
 
-        let exe = claude::caminho_do_claude(&self.pastas, versao_do_claude);
-        let mut proc_isolado = isolamento
-            .abrir(&exe, &contexto.args_finais, &contexto.cwd_abs, &contexto.env_final)
-            .map_err(|e| {
-                (
+        if let Err(e) = vaga.conceder(&pastas_proc, &contexto.cwd_abs) {
+            encerrar_vaga_com_log(vaga, processo_id);
+            return Err((
+                MotivoDaFalhaNoComputador::Politica,
+                format!("falha ao conceder ACLs de isolamento: {e}"),
+            ));
+        }
+
+        let mut proc_isolado = match vaga.abrir(
+            exe_conferido.caminho(),
+            &contexto.args_finais,
+            &contexto.cwd_abs,
+            &contexto.env_final,
+        ) {
+            Ok(proc_isolado) => proc_isolado,
+            Err(e) => {
+                encerrar_vaga_com_log(vaga, processo_id);
+                return Err((
                     MotivoDaFalhaNoComputador::Erro,
                     format!("falha ao abrir claude.exe: {e}"),
-                )
-            })?;
+                ));
+            }
+        };
+
+        drop(exe_conferido);
 
         let pid = proc_isolado.pid();
-
-        #[cfg(windows)]
-        let job = prender_no_job_object(proc_isolado.handle_bruto());
 
         let (child_stdin, child_stdout, child_stderr) = match (
             proc_isolado.stdin.take(),
@@ -499,6 +1031,9 @@ impl GerenciadorDeProcessos {
             (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
             (stdin, stdout, _) => {
                 let _ = proc_isolado.matar();
+                proc_isolado.fechar_job();
+                drop(proc_isolado);
+                encerrar_vaga_com_log(vaga, processo_id);
                 let ausente = if stdin.is_none() {
                     "stdin"
                 } else if stdout.is_none() {
@@ -515,6 +1050,9 @@ impl GerenciadorDeProcessos {
 
         if let Err(e) = proc_isolado.retomar() {
             let _ = proc_isolado.matar();
+            proc_isolado.fechar_job();
+            drop(proc_isolado);
+            encerrar_vaga_com_log(vaga, processo_id);
             return Err((
                 MotivoDaFalhaNoComputador::Erro,
                 format!("falha ao retomar claude.exe: {e}"),
@@ -525,20 +1063,20 @@ impl GerenciadorDeProcessos {
 
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
         let (morte_tx, morte_rx) = mpsc::unbounded_channel();
-        let encerrado = Arc::new(Notify::new());
+        let (encerrado_tx, encerrado_rx) = watch::channel(false);
 
         let stdin_task = iniciar_escritor_stdin(child_stdin, stdin_rx, processo_id.to_string());
         let stdout_task = iniciar_leitor_linha(
             child_stdout,
             processo_id.to_string(),
             self.saida.clone(),
-            false,
+            ModoLeitor::Stdout(morte_tx.clone()),
         );
         let stderr_task = iniciar_leitor_linha(
             child_stderr,
             processo_id.to_string(),
             self.saida.clone(),
-            true,
+            ModoLeitor::Stderr,
         );
 
         let cwd_seguro = Arc::new(contexto.cwd_seguro);
@@ -547,8 +1085,12 @@ impl GerenciadorDeProcessos {
         {
             let mut guarda = self.estado.lock().await;
             guarda.reservados.remove(processo_id);
+            guarda.bytes_arquivo_processo.remove(processo_id);
+            guarda
+                .arquivos_parciais
+                .retain(|(id, _), _| id != processo_id);
 
-            if let Some(pendentes) = guarda.filas_pendentes.remove(processo_id) {
+            if let Some(pendentes) = guarda.filas_pendentes.remover(processo_id) {
                 for item in pendentes {
                     let _ = stdin_tx.send(item);
                 }
@@ -559,7 +1101,7 @@ impl GerenciadorDeProcessos {
                 ProcessoAtivo {
                     stdin_tx,
                     morte_tx,
-                    encerrado: Arc::clone(&encerrado),
+                    encerrado: encerrado_rx,
                     cwd_seguro,
                     transferencias,
                 },
@@ -578,16 +1120,26 @@ impl GerenciadorDeProcessos {
 
         let gerenciador = self.clone();
         let id_proc = processo_id.to_string();
-        let config_limpar = contexto.config_abs;
         tokio::spawn(async move {
-            #[cfg(windows)]
-            let _job = job;
+            let (resultado, motivo_morte) = esperar_processo(Arc::clone(&proc_isolado), morte_rx).await;
 
-            let resultado = esperar_processo(proc_isolado, morte_rx).await;
-
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
+            proc_isolado.fechar_job();
             stdin_task.abort();
+
+            let stdout_abort = stdout_task.abort_handle();
+            let stderr_abort = stderr_task.abort_handle();
+            let leitores = tokio::time::timeout(PRAZO_LEITORES_SAIDA, async {
+                let _ = tokio::join!(stdout_task, stderr_task);
+            })
+            .await;
+            if leitores.is_err() {
+                crate::log_warn!(
+                    "motor/processos: prazo de {} s esgotado aguardando leitores de '{id_proc}'",
+                    PRAZO_LEITORES_SAIDA.as_secs()
+                );
+                stdout_abort.abort();
+                stderr_abort.abort();
+            }
 
             let codigo = match resultado {
                 Ok(c) => c,
@@ -601,25 +1153,43 @@ impl GerenciadorDeProcessos {
 
             gerenciador.registrar_saida(&id_proc).await;
 
+            match tokio::task::spawn_blocking(move || {
+                let res_vaga = vaga.encerrar();
+                let res_pastas = pastas_proc.apagar();
+                (res_vaga, res_pastas)
+            })
+            .await
+            {
+                Ok((res_vaga, res_pastas)) => {
+                    if let Err(e) = res_vaga {
+                        crate::log_warn!(
+                            "motor/processos: falha ao encerrar vaga de '{id_proc}': {e}"
+                        );
+                    }
+                    if let Err(e) = res_pastas {
+                        crate::log_warn!(
+                            "motor/processos: falha ao apagar pastas de '{id_proc}': {e}"
+                        );
+                    }
+                }
+                Err(e) => {
+                    crate::log_warn!(
+                        "motor/processos: falha ao aguardar limpeza de '{id_proc}': {e}"
+                    );
+                }
+            }
+
             let _ = gerenciador
                 .saida
                 .send(MensagemDoComputador::Saiu {
                     processo_id: id_proc.clone(),
                     codigo,
                     sinal: None,
-                    motivo: None,
+                    motivo: motivo_morte,
                 })
                 .await;
 
-            if let Err(e) = tokio::fs::remove_dir_all(&config_limpar).await {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    crate::log_warn!(
-                        "motor/processos: falha ao apagar sessão '{id_proc}': {e}"
-                    );
-                }
-            }
-
-            encerrado.notify_waiters();
+            let _ = encerrado_tx.send(true);
         });
 
         Ok(())
@@ -629,7 +1199,11 @@ impl GerenciadorDeProcessos {
         let ativo = {
             let mut guarda = self.estado.lock().await;
             let ativo = guarda.ativos.remove(processo_id);
-            guarda.filas_pendentes.remove(processo_id);
+            guarda.filas_pendentes.remover(processo_id);
+            guarda.bytes_arquivo_processo.remove(processo_id);
+            guarda
+                .arquivos_parciais
+                .retain(|(id, _), _| id != processo_id);
             if guarda.encerrados_recentes.len() >= LIMITE_HISTORICO_ENCERRADOS {
                 guarda.encerrados_recentes.pop_front();
             }
@@ -720,6 +1294,17 @@ impl GerenciadorDeProcessos {
             return;
         }
 
+        if uploads.len() >= MAX_UPLOADS_POR_PROCESSO {
+            drop(uploads);
+            self.enviar_erro_cwd(
+                processo_id,
+                pedido_id,
+                format!("limite de {MAX_UPLOADS_POR_PROCESSO} uploads simultâneos por processo atingido"),
+            )
+            .await;
+            return;
+        }
+
         let (tx, rx) = mpsc::unbounded_channel();
         uploads.insert(pedido_id.clone(), tx);
         drop(uploads);
@@ -753,10 +1338,24 @@ impl GerenciadorDeProcessos {
             return;
         }
 
+        let Ok(permissao_listagem) = Arc::clone(&transferencias.listagens_semaforo).try_acquire_owned()
+        else {
+            self.enviar_erro_cwd(
+                processo_id,
+                pedido_id,
+                format!(
+                    "limite de {MAX_LISTAGENS_POR_PROCESSO} listagens simultâneas por processo atingido"
+                ),
+            )
+            .await;
+            return;
+        };
+
         let cancelar_rx = transferencias.cancelado.subscribe();
         let transferencias_clone = Arc::clone(&transferencias);
         let saida = self.saida.clone();
         let handle = tokio::spawn(async move {
+            let _permissao = permissao_listagem;
             let resultado = tokio::task::spawn_blocking(move || {
                 listar_cwd_sincrono(&cwd_seguro, &cancelar_rx)
             })
@@ -808,10 +1407,24 @@ impl GerenciadorDeProcessos {
             return;
         }
 
+        let Ok(permissao_leitura) = Arc::clone(&transferencias.leituras_semaforo).try_acquire_owned()
+        else {
+            self.enviar_erro_cwd(
+                processo_id,
+                pedido_id,
+                format!(
+                    "limite de {MAX_LEITURAS_POR_PROCESSO} leituras simultâneas por processo atingido"
+                ),
+            )
+            .await;
+            return;
+        };
+
         let cancelar_rx = transferencias.cancelado.subscribe();
         let transferencias_clone = Arc::clone(&transferencias);
         let saida = self.saida.clone();
         let handle = tokio::spawn(async move {
+            let _permissao = permissao_leitura;
             let resultado = tokio::task::spawn_blocking(move || {
                 ler_cwd_sincrono(&cwd_seguro, &caminho, bytes, &sha256)
             })
@@ -881,6 +1494,11 @@ impl GerenciadorDeProcessos {
     }
 
     async fn enfileirar_stdin(&self, processo_id: &str, item: ItemDeStdin) {
+        if let Err(e) = validar_processo_id(processo_id) {
+            crate::log_warn!("motor/processos: stdin ignorado para processoId inválido: {e}");
+            return;
+        }
+
         let mut guarda = self.estado.lock().await;
         if let Some(ativo) = guarda.ativos.get(processo_id) {
             let _ = ativo.stdin_tx.send(item);
@@ -889,16 +1507,8 @@ impl GerenciadorDeProcessos {
         if guarda.encerrados_recentes.iter().any(|id| id == processo_id) {
             return;
         }
-        let fila = guarda
-            .filas_pendentes
-            .entry(processo_id.to_string())
-            .or_default();
-        if fila.len() < LIMITE_FILA_PENDENTE {
-            fila.push(item);
-        } else {
-            crate::log_warn!(
-                "motor/processos: fila pendente de stdin cheia para '{processo_id}'"
-            );
+        if let Err(motivo) = guarda.filas_pendentes.enfileirar(processo_id, item) {
+            crate::log_warn!("motor/processos: {motivo} ('{processo_id}')");
         }
     }
 
@@ -936,22 +1546,26 @@ impl GerenciadorDeProcessos {
 async fn esperar_processo(
     processo: Arc<ProcessoIsolado>,
     mut morte_rx: mpsc::UnboundedReceiver<ComandoMorte>,
-) -> Result<Option<i32>, String> {
+) -> (Result<Option<i32>, String>, Option<String>) {
     let mut prazo_sigterm: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let mut espera = std::pin::pin!(processo.esperar());
 
     loop {
         tokio::select! {
-            res = &mut espera => {
-                return res;
-            }
+            biased;
             cmd = morte_rx.recv() => {
                 match cmd {
                     Some(ComandoMorte::Kill) => {
                         if let Err(e) = processo.matar() {
                             crate::log_warn!("motor/processos: falha ao matar processo: {e}");
                         }
-                        return espera.await;
+                        return (espera.await, None);
+                    }
+                    Some(ComandoMorte::MatarComMotivo(motivo)) => {
+                        if let Err(e) = processo.matar() {
+                            crate::log_warn!("motor/processos: falha ao matar processo ({motivo}): {e}");
+                        }
+                        return (espera.await, Some(motivo));
                     }
                     Some(ComandoMorte::Term) => {
                         if prazo_sigterm.is_none() {
@@ -959,7 +1573,7 @@ async fn esperar_processo(
                         }
                     }
                     None => {
-                        return espera.await;
+                        return (espera.await, None);
                     }
                 }
             }
@@ -973,7 +1587,17 @@ async fn esperar_processo(
                 if let Err(e) = processo.matar() {
                     crate::log_warn!("motor/processos: falha ao encerrar processo após SIGTERM: {e}");
                 }
-                return espera.await;
+                return (espera.await, None);
+            }
+            res = &mut espera => {
+                let mut motivo = None;
+                while let Ok(cmd) = morte_rx.try_recv() {
+                    if let ComandoMorte::MatarComMotivo(m) = cmd {
+                        motivo = Some(m);
+                        break;
+                    }
+                }
+                return (res, motivo);
             }
         }
     }
@@ -1017,40 +1641,174 @@ where
     })
 }
 
+enum ModoLeitor {
+    Stdout(mpsc::UnboundedSender<ComandoMorte>),
+    Stderr,
+}
+
+enum LinhaLida {
+    Eof,
+    Dados(Vec<u8>),
+    StdoutExcedeuTeto,
+}
+
+async fn ler_proxima_linha_limitada<R>(
+    reader: &mut BufReader<R>,
+    eh_stderr: bool,
+) -> std::io::Result<LinhaLida>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut descartando_ate_nl = false;
+
+    loop {
+        let chunk = match reader.fill_buf().await {
+            Ok(c) => c,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+
+        if chunk.is_empty() {
+            if !descartando_ate_nl && buf.is_empty() {
+                return Ok(LinhaLida::Eof);
+            }
+            if !eh_stderr && buf.len() > TETO_LINHA_STDOUT_BYTES {
+                return Ok(LinhaLida::StdoutExcedeuTeto);
+            }
+            return Ok(LinhaLida::Dados(buf));
+        }
+
+        let pos_nl = chunk.iter().position(|&b| b == b'\n');
+
+        if eh_stderr {
+            if !descartando_ate_nl {
+                match pos_nl {
+                    Some(pos) => {
+                        let fatia = &chunk[..pos];
+                        let espaco = TETO_LINHA_STDERR_BYTES.saturating_sub(buf.len());
+                        if fatia.len() <= espaco {
+                            buf.extend_from_slice(fatia);
+                            if buf.last() == Some(&b'\r') {
+                                buf.pop();
+                            }
+                        } else {
+                            buf.extend_from_slice(&fatia[..espaco]);
+                        }
+                        reader.consume(pos + 1);
+                        return Ok(LinhaLida::Dados(buf));
+                    }
+                    None => {
+                        let espaco = TETO_LINHA_STDERR_BYTES.saturating_sub(buf.len());
+                        if chunk.len() <= espaco {
+                            buf.extend_from_slice(chunk);
+                        } else {
+                            buf.extend_from_slice(&chunk[..espaco]);
+                            descartando_ate_nl = true;
+                        }
+                        let consumido = chunk.len();
+                        reader.consume(consumido);
+                    }
+                }
+            } else {
+                match pos_nl {
+                    Some(pos) => {
+                        reader.consume(pos + 1);
+                        return Ok(LinhaLida::Dados(buf));
+                    }
+                    None => {
+                        let consumido = chunk.len();
+                        reader.consume(consumido);
+                    }
+                }
+            }
+        } else {
+            match pos_nl {
+                Some(pos) => {
+                    let fatia = &chunk[..pos];
+                    if buf.len().saturating_add(fatia.len()) > TETO_LINHA_STDOUT_BYTES + 1 {
+                        reader.consume(pos + 1);
+                        return Ok(LinhaLida::StdoutExcedeuTeto);
+                    }
+                    buf.extend_from_slice(fatia);
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                    reader.consume(pos + 1);
+                    if buf.len() > TETO_LINHA_STDOUT_BYTES {
+                        return Ok(LinhaLida::StdoutExcedeuTeto);
+                    }
+                    return Ok(LinhaLida::Dados(buf));
+                }
+                None => {
+                    let potencial = buf.len().saturating_add(chunk.len());
+                    if potencial > TETO_LINHA_STDOUT_BYTES + 1
+                        || (potencial == TETO_LINHA_STDOUT_BYTES + 1
+                            && chunk.last() != Some(&b'\r'))
+                    {
+                        let consumido = chunk.len();
+                        reader.consume(consumido);
+                        return Ok(LinhaLida::StdoutExcedeuTeto);
+                    }
+                    buf.extend_from_slice(chunk);
+                    let consumido = chunk.len();
+                    reader.consume(consumido);
+                }
+            }
+        }
+    }
+}
+
+fn truncar_utf8_ate_bytes(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut fim = max_bytes;
+    while fim > 0 && !s.is_char_boundary(fim) {
+        fim -= 1;
+    }
+    s.truncate(fim);
+    s
+}
+
 fn iniciar_leitor_linha<R>(
     leitor: R,
     processo_id: String,
     saida: mpsc::Sender<MensagemDoComputador>,
-    eh_stderr: bool,
+    modo: ModoLeitor,
 ) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         let mut reader = BufReader::new(leitor);
-        let mut buf = Vec::new();
+        let eh_stderr = matches!(modo, ModoLeitor::Stderr);
 
         loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    if buf.last() == Some(&b'\n') {
-                        buf.pop();
-                        if buf.last() == Some(&b'\r') {
-                            buf.pop();
-                        }
+            match ler_proxima_linha_limitada(&mut reader, eh_stderr).await {
+                Ok(LinhaLida::Eof) => break,
+                Ok(LinhaLida::StdoutExcedeuTeto) => {
+                    crate::log_warn!(
+                        "motor/processos: linha de stdout de '{processo_id}' excedeu 15 MiB; encerrando processo"
+                    );
+                    if let ModoLeitor::Stdout(ref morte_tx) = modo {
+                        let _ = morte_tx.send(ComandoMorte::MatarComMotivo(
+                            "linha de stdout excedeu o limite de 15 MiB".into(),
+                        ));
                     }
-                    let linha = String::from_utf8_lossy(&buf).into_owned();
+                    break;
+                }
+                Ok(LinhaLida::Dados(buf)) => {
+                    let linha_bruta = String::from_utf8_lossy(&buf).into_owned();
                     let msg = if eh_stderr {
                         MensagemDoComputador::Stderr {
                             processo_id: processo_id.clone(),
-                            linha,
+                            linha: truncar_utf8_ate_bytes(linha_bruta, TETO_LINHA_STDERR_BYTES),
                         }
                     } else {
                         MensagemDoComputador::Stdout {
                             processo_id: processo_id.clone(),
-                            linha,
+                            linha: linha_bruta,
                         }
                     };
                     if saida.send(msg).await.is_err() {
@@ -1069,43 +1827,59 @@ where
     })
 }
 
-async fn gravar_pedaco(destino: &Path, parte: u32, dados_base64: &str) -> Result<(), String> {
-    let bytes = STANDARD
-        .decode(dados_base64.as_bytes())
-        .map_err(|e| format!("base64 inválido: {e}"))?;
-
-    if let Some(pai) = destino.parent() {
-        tokio::fs::create_dir_all(pai)
-            .await
-            .map_err(|e| format!("falha ao criar pasta '{}': {e}", pai.display()))?;
+fn validar_processo_id(processo_id: &str) -> Result<(), String> {
+    if processo_id.is_empty() || processo_id.len() > MAX_LEN_PROCESSO_ID {
+        return Err(format!(
+            "processoId inválido (deve ter entre 1 e {MAX_LEN_PROCESSO_ID} caracteres): '{processo_id}'"
+        ));
     }
-
-    let mut arquivo = if parte == 0 {
-        tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(destino)
-            .await
-    } else {
-        tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(destino)
-            .await
+    if !processo_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!(
+            "processoId contém caracteres inválidos (permitido apenas [A-Za-z0-9-]): '{processo_id}'"
+        ));
     }
-    .map_err(|e| format!("falha ao abrir '{}': {e}", destino.display()))?;
-
-    arquivo
-        .write_all(&bytes)
-        .await
-        .map_err(|e| format!("falha ao escrever '{}': {e}", destino.display()))?;
-    arquivo
-        .flush()
-        .await
-        .map_err(|e| format!("falha ao sincronizar '{}': {e}", destino.display()))?;
-
     Ok(())
+}
+
+fn verificar_pasta_sem_reparse_se_existir(caminho: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(caminho) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("symlink recusado em '{}'", caminho.display()));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(format!("reparse point recusado em '{}'", caminho.display()));
+                }
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "caminho '{}' não é um diretório regular",
+                    caminho.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "falha ao inspecionar '{}': {e}",
+            caminho.display()
+        )),
+    }
+}
+
+fn encerrar_vaga_com_log(vaga: Vaga, processo_id: &str) {
+    if let Err(e) = vaga.encerrar() {
+        crate::log_warn!(
+            "motor/processos: falha ao devolver vaga de '{processo_id}': {e}"
+        );
+    }
 }
 
 fn validar_hash_plugin(plugins_base: &Path, hash: &str) -> Result<(), String> {
@@ -1159,7 +1933,7 @@ fn preparar_contexto_abertura(
     args: &[String],
     env: &BTreeMap<String, String>,
     cwd: &str,
-    config_dir: &Path,
+    pastas_proc: &PastasDoProcesso,
     pastas: &Pastas,
     plugins_snapshot: &HashMap<String, PathBuf>,
     url_ws: &str,
@@ -1170,8 +1944,15 @@ fn preparar_contexto_abertura(
     let cwd_seguro = CwdSeguro::abrir(&pastas.trabalho, cwd)
         .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
 
-    let config_abs = garantir_absoluto(config_dir);
+    let pastas_proc_abs = PastasDoProcesso {
+        raiz: garantir_absoluto(&pastas_proc.raiz),
+        config: garantir_absoluto(&pastas_proc.config),
+        perfil: garantir_absoluto(&pastas_proc.perfil),
+        tmp: garantir_absoluto(&pastas_proc.tmp),
+    };
+    let config_abs = pastas_proc_abs.config.clone();
     let cwd_abs = garantir_absoluto(cwd_seguro.raiz());
+    let terminal_abs = garantir_absoluto(&terminal::pasta(pastas));
 
     let marcadores = Marcadores {
         config: config_abs.clone(),
@@ -1198,7 +1979,8 @@ fn preparar_contexto_abertura(
     politica::validar_env_do_portao(&env_filtrado, url_ws)
         .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
 
-    let env_final = politica::montar_env(&env_filtrado, pastas, &config_abs);
+    let env_final = politica::montar_env(&env_filtrado, &pastas_proc_abs, &terminal_abs)
+        .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
 
     Ok(ContextoAbertura {
         cwd_seguro,
@@ -2015,66 +2797,131 @@ fn ler_cwd_sincrono(
     Ok(conteudo)
 }
 
-#[cfg(windows)]
-struct JobObject(windows::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-unsafe impl Send for JobObject {}
-
-#[cfg(windows)]
-unsafe impl Sync for JobObject {}
-
-#[cfg(windows)]
-impl Drop for JobObject {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+fn verificar_rede_e_firewall(cache: &CacheRegraFirewall) -> Result<(), String> {
+    match existe_rede_conectada_publica() {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            if cache.verificar_com(consultar_regra_firewall_netsh) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "rede conectada é Pública e a regra de firewall '{REGRA_FIREWALL_AGENTE}' não existe"
+                ))
+            }
+        }
+        Err(e) => {
+            crate::log_warn!(
+                "motor/processos: falha ao consultar INetworkListManager ({e}); conferindo regra de firewall"
+            );
+            if cache.verificar_com(consultar_regra_firewall_netsh) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "não foi possível confirmar rede privada e a regra de firewall '{REGRA_FIREWALL_AGENTE}' não existe: {e}"
+                ))
+            }
         }
     }
 }
 
 #[cfg(windows)]
-fn prender_no_job_object(processo: windows::Win32::Foundation::HANDLE) -> Option<JobObject> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+fn existe_rede_conectada_publica() -> Result<bool, String> {
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Networking::NetworkListManager::{
+        INetwork, INetworkListManager, NetworkListManager, NLM_ENUM_NETWORK_CONNECTED,
+        NLM_NETWORK_CATEGORY_PUBLIC,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
 
-    if processo.is_invalid() {
-        return None;
-    }
-    unsafe {
-        let job = match CreateJobObjectW(None, PCWSTR::null()) {
-            Ok(h) => h,
-            Err(e) => {
-                crate::log_warn!("motor/processos: CreateJobObjectW falhou: {e}");
-                return None;
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
             }
-        };
-        let guard = JobObject(job);
-
-        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-
-        if let Err(e) = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        ) {
-            crate::log_warn!("motor/processos: SetInformationJobObject falhou: {e}");
-            return None;
         }
-
-        if let Err(e) = AssignProcessToJobObject(job, processo) {
-            crate::log_warn!("motor/processos: AssignProcessToJobObject falhou: {e}");
-            return None;
-        }
-
-        Some(guard)
     }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let precisa_uninit = if hr == S_OK || hr == S_FALSE {
+        true
+    } else if hr == RPC_E_CHANGED_MODE {
+        false
+    } else {
+        return Err(format!("CoInitializeEx falhou: {hr:?}"));
+    };
+    let _com_guard = ComGuard(precisa_uninit);
+
+    let manager: INetworkListManager =
+        unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) }
+            .map_err(|e| format!("CoCreateInstance(NetworkListManager) falhou: {e}"))?;
+
+    let enum_redes = unsafe { manager.GetNetworks(NLM_ENUM_NETWORK_CONNECTED) }
+        .map_err(|e| format!("INetworkListManager::GetNetworks falhou: {e}"))?;
+
+    let mut buf: [Option<INetwork>; 1] = [None];
+    loop {
+        buf[0] = None;
+        let mut fetched = 0u32;
+        if let Err(e) = unsafe { enum_redes.Next(&mut buf, Some(&mut fetched)) } {
+            return Err(format!("IEnumNetworks::Next falhou: {e}"));
+        }
+        if fetched == 0 {
+            break;
+        }
+        if let Some(rede) = buf[0].take() {
+            let cat = unsafe { rede.GetCategory() }
+                .map_err(|e| format!("INetwork::GetCategory falhou: {e}"))?;
+            if cat == NLM_NETWORK_CATEGORY_PUBLIC {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+#[cfg(not(windows))]
+fn existe_rede_conectada_publica() -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn consultar_regra_firewall_netsh() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let netsh = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join("netsh.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("netsh.exe"));
+
+    match std::process::Command::new(netsh)
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            &format!("name={REGRA_FIREWALL_AGENTE}"),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => out.status.success(),
+        Err(e) => {
+            crate::log_warn!("motor/processos: falha ao executar netsh advfirewall: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn consultar_regra_firewall_netsh() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -2117,7 +2964,13 @@ mod tests {
         .await;
 
         let gravado = tokio::fs::read_to_string(
-            pastas.sessoes.join("p1").join("projects").join("c").join("sessao.jsonl"),
+            pastas
+                .para_processo("p1")
+                .unwrap()
+                .config
+                .join("projects")
+                .join("c")
+                .join("sessao.jsonl"),
         )
         .await
         .unwrap();
@@ -2159,7 +3012,7 @@ mod tests {
                 detalhe: Some("Claude 9.9.9 não está pronto".into()),
             }
         );
-        assert!(!pastas.sessoes.join("p1").exists());
+        assert!(!pastas.processos.join("p1").exists());
         assert_eq!(ger.contagem(), 0);
 
         let _ = std::fs::remove_dir_all(&raiz);
@@ -2175,14 +3028,8 @@ mod tests {
         let pastas = Pastas::de_base(raiz.clone());
         pastas.criar_todas().unwrap();
 
-        let dir_claude = pastas.claude.join("1.0.0");
-        std::fs::create_dir_all(&dir_claude).unwrap();
-        std::fs::write(dir_claude.join("claude.exe"), b"dummy").unwrap();
-        std::fs::write(
-            dir_claude.join("verificado.json"),
-            r#"{"sha256":"abc123","size":5}"#,
-        )
-        .unwrap();
+        preparar_claude_teste(&pastas, "2.1.332", b"dummy");
+        preparar_terminal_teste(&pastas);
 
         let (tx, mut rx) = mpsc::channel(16);
         let ger = GerenciadorDeProcessos::novo(
@@ -2190,11 +3037,12 @@ mod tests {
             Arc::new(Err("AppContainer bloqueado".into())),
             tx,
             "wss://flow.example/motor/tunel".into(),
-        );
+        )
+        .com_rede_para_teste(Ok(()));
 
         ger.tratar(MensagemParaOComputador::Abrir {
-            processo_id: "p_iso".into(),
-            versao_do_claude: "1.0.0".into(),
+            processo_id: "p-iso".into(),
+            versao_do_claude: "2.1.332".into(),
             args: vec![],
             env: BTreeMap::new(),
             cwd: "ag1/cli1".into(),
@@ -2205,12 +3053,12 @@ mod tests {
         assert_eq!(
             resp,
             MensagemDoComputador::Falha {
-                processo_id: "p_iso".into(),
+                processo_id: "p-iso".into(),
                 motivo: MotivoDaFalhaNoComputador::Erro,
                 detalhe: Some("isolamento indisponível: AppContainer bloqueado".into()),
             }
         );
-        assert!(!pastas.sessoes.join("p_iso").exists());
+        assert!(!pastas.processos.join("p-iso").exists());
         assert!(!pastas.trabalho.join("ag1").exists());
         assert_eq!(ger.contagem(), 0);
 
@@ -2245,18 +3093,22 @@ mod tests {
             self
         }
 
+        fn com_rede_para_teste(mut self, resultado: Result<(), String>) -> Self {
+            self.verificador_rede_teste = Some(Arc::new(move || resultado.clone()));
+            self
+        }
+
         async fn inserir_ativo_para_teste(&self, processo_id: &str, cwd: &str) {
             let cwd_seguro = Arc::new(
                 CwdSeguro::abrir(&self.pastas.trabalho, cwd).expect("cwd de teste deve abrir"),
             );
             let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
             let (morte_tx, mut morte_rx) = mpsc::unbounded_channel();
-            let encerrado = Arc::new(Notify::new());
-            let encerrado_clone = Arc::clone(&encerrado);
+            let (encerrado_tx, encerrado_rx) = watch::channel(false);
             tokio::spawn(async move {
                 while let Some(cmd) = morte_rx.recv().await {
-                    if matches!(cmd, ComandoMorte::Kill) {
-                        encerrado_clone.notify_waiters();
+                    if matches!(cmd, ComandoMorte::Kill | ComandoMorte::MatarComMotivo(_)) {
+                        let _ = encerrado_tx.send(true);
                         break;
                     }
                 }
@@ -2268,12 +3120,81 @@ mod tests {
                 ProcessoAtivo {
                     stdin_tx,
                     morte_tx,
-                    encerrado,
+                    encerrado: encerrado_rx,
                     cwd_seguro,
                     transferencias: EstadoTransferenciasProcesso::novo(),
                 },
             );
         }
+    }
+
+    const GANCHO_TESTE: &[u8] = include_bytes!("../../recursos/gancho/gancho.dll");
+
+    fn preparar_terminal_teste(pastas: &Pastas) {
+        let dir = terminal::pasta(pastas);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pwsh_bytes = b"pwsh-simulado";
+        std::fs::write(dir.join("pwsh.exe"), pwsh_bytes).unwrap();
+        std::fs::write(dir.join("gancho.dll"), GANCHO_TESTE).unwrap();
+        let verificado = serde_json::json!({
+            "versao": terminal::VERSAO,
+            "pwsh": {
+                "sha256": sha256_hex_de_bytes(pwsh_bytes),
+                "size": pwsh_bytes.len() as u64,
+            },
+            "gancho": {
+                "sha256": sha256_hex_de_bytes(GANCHO_TESTE),
+                "size": GANCHO_TESTE.len() as u64,
+            },
+        });
+        std::fs::write(dir.join("verificado.json"), verificado.to_string()).unwrap();
+    }
+
+    fn preparar_claude_teste(pastas: &Pastas, versao: &str, conteudo: &[u8]) {
+        let dir = pastas.claude.join(versao);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("claude.exe"), conteudo).unwrap();
+        let verificado = serde_json::json!({
+            "sha256": sha256_hex_de_bytes(conteudo),
+            "size": conteudo.len() as u64,
+        });
+        std::fs::write(dir.join("verificado.json"), verificado.to_string()).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn preparar_claude_cmd_teste(pastas: &Pastas, versao: &str) {
+        let system32 = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+        let cmd_bytes = std::fs::read(system32.join("cmd.exe")).expect("ler cmd.exe");
+        preparar_claude_teste(pastas, versao, &cmd_bytes);
+    }
+
+    fn env_portao_valido() -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "ANTHROPIC_BASE_URL".into(),
+            "https://flow.example/motor/api".into(),
+        );
+        env.insert(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde".into(),
+        );
+        env
+    }
+
+    #[cfg(windows)]
+    fn criar_isolamento_teste(nome: &str, pastas: &Pastas, qtd: usize) -> (Isolamento, Vec<String>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ_ISO: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ_ISO.fetch_add(1, Ordering::Relaxed);
+        let nomes: Vec<String> = (0..qtd)
+            .map(|i| format!("HaxysFlow.TProc.{}.{}.{}.{}", std::process::id(), seq, nome, i))
+            .collect();
+        let refs: Vec<&str> = nomes.iter().map(String::as_str).collect();
+        let iso = super::super::isolamento::preparar_com_nomes(&refs, pastas)
+            .expect("preparar_com_nomes de teste");
+        (iso, nomes)
     }
 
     fn nova_pasta_teste_proc(nome: &str) -> PathBuf {
@@ -2323,27 +3244,23 @@ mod tests {
         let raiz = nova_pasta_teste_proc("ctx_abertura");
         let pastas = Pastas::de_base(raiz.clone());
         pastas.criar_todas().unwrap();
-        let config_dir = pastas.sessoes.join("p1");
+        let pastas_proc = pastas.para_processo("p1").unwrap();
         let plugins = HashMap::new();
 
-        let mut env_ok = BTreeMap::new();
-        env_ok.insert("ANTHROPIC_BASE_URL".into(), "https://flow.example/motor/api".into());
-        env_ok.insert(
-            "CLAUDE_CODE_OAUTH_TOKEN".into(),
-            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde".into(),
-        );
+        let env_ok = env_portao_valido();
 
         let ok = preparar_contexto_abertura(
             &[],
             &env_ok,
             "ag1/cli1",
-            &config_dir,
+            &pastas_proc,
             &pastas,
             &plugins,
             "wss://flow.example/motor/tunel",
         )
         .expect("contexto válido deve passar");
         assert!(ok.cwd_seguro.raiz().ends_with(Path::new("ag1").join("cli1")));
+        assert_eq!(ok.config_abs, pastas_proc.config);
         drop(ok);
 
         let mut env_ruim = env_ok.clone();
@@ -2352,7 +3269,7 @@ mod tests {
             &[],
             &env_ruim,
             "ag1/cli1",
-            &config_dir,
+            &pastas_proc,
             &pastas,
             &plugins,
             "wss://flow.example/motor/tunel",
@@ -2365,7 +3282,7 @@ mod tests {
             &[],
             &env_ok,
             "../fora",
-            &config_dir,
+            &pastas_proc,
             &pastas,
             &plugins,
             "wss://flow.example/motor/tunel",
@@ -3218,6 +4135,725 @@ mod tests {
         assert!(listar_temporarios_em(&cwd_raiz).is_empty());
 
         ger.matar_todos().await;
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn abrir_falha_quando_terminal_ausente() {
+        let raiz = nova_pasta_teste_proc("term_ausente");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        preparar_claude_teste(&pastas, "2.1.332", b"dummy");
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("nao deveria chegar aqui".into())),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_rede_para_teste(Ok(()));
+
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-term".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+
+        match rx.recv().await.unwrap() {
+            MensagemDoComputador::Falha {
+                processo_id,
+                motivo,
+                detalhe,
+            } => {
+                assert_eq!(processo_id, "p-term");
+                assert_eq!(motivo, MotivoDaFalhaNoComputador::ClaudeAusente);
+                assert!(detalhe
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("PowerShell"));
+            }
+            outro => panic!("esperava Falha, veio {outro:?}"),
+        }
+        assert!(!pastas.processos.join("p-term").exists());
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn rede_publica_sem_regra_recusa_com_politica_e_cache_expira() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let chamadas = AtomicUsize::new(0);
+        let cache = CacheRegraFirewall::novo(Duration::from_millis(30));
+        assert!(!cache.verificar_com(|| {
+            chamadas.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+        assert!(!cache.verificar_com(|| {
+            chamadas.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        assert_eq!(chamadas.load(Ordering::SeqCst), 1, "resultado deve vir do cache dentro do TTL");
+
+        std::thread::sleep(Duration::from_millis(45));
+        assert!(cache.verificar_com(|| {
+            chamadas.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        assert_eq!(chamadas.load(Ordering::SeqCst), 2, "após TTL deve reconsultar");
+
+        let raiz = nova_pasta_teste_proc("rede_politica");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        preparar_claude_teste(&pastas, "2.1.332", b"dummy");
+        preparar_terminal_teste(&pastas);
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("nao deveria chegar no isolamento".into())),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_rede_para_teste(Err(
+            "rede conectada é Pública e a regra de firewall 'Haxys Flow - agente isolado' não existe"
+                .into(),
+        ));
+
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-rede".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::Falha {
+                processo_id,
+                motivo: MotivoDaFalhaNoComputador::Politica,
+                ..
+            } if processo_id == "p-rede"
+        ));
+        assert!(!pastas.processos.join("p-rede").exists());
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn leitor_linha_gigante_stdout_mata_com_motivo_e_stderr_trunca_a_64kib() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1) Stdout > 15 MiB envia ComandoMorte::MatarComMotivo
+        let (mut escrita_out, leitura_out) = tokio::io::duplex(64 * 1024);
+        let (saida_tx, mut saida_rx) = mpsc::channel(16);
+        let (morte_tx, mut morte_rx) = mpsc::unbounded_channel();
+
+        let task_out = iniciar_leitor_linha(
+            leitura_out,
+            "p-gigante".into(),
+            saida_tx.clone(),
+            ModoLeitor::Stdout(morte_tx),
+        );
+
+        let escritor = tokio::spawn(async move {
+            // Linha exatamente de 15 MiB passa.
+            let exata = vec![b'a'; TETO_LINHA_STDOUT_BYTES];
+            escrita_out.write_all(&exata).await.unwrap();
+            escrita_out.write_all(b"\n").await.unwrap();
+
+            // Linha de 15 MiB + 1 byte dispara morte com motivo.
+            let gigante = vec![b'b'; TETO_LINHA_STDOUT_BYTES + 1];
+            let _ = escrita_out.write_all(&gigante).await;
+            let _ = escrita_out.write_all(b"\n").await;
+        });
+
+        match saida_rx.recv().await.unwrap() {
+            MensagemDoComputador::Stdout { linha, .. } => {
+                assert_eq!(linha.len(), TETO_LINHA_STDOUT_BYTES);
+            }
+            outro => panic!("esperava Stdout exato de 15 MiB, veio {outro:?}"),
+        }
+
+        let cmd = tokio::time::timeout(Duration::from_secs(5), morte_rx.recv())
+            .await
+            .expect("deve disparar morte por linha gigante")
+            .unwrap();
+        match cmd {
+            ComandoMorte::MatarComMotivo(motivo) => {
+                assert!(motivo.contains("15 MiB"));
+            }
+            _ => panic!("esperava ComandoMorte::MatarComMotivo"),
+        }
+        task_out.await.unwrap();
+        let _ = escritor.await;
+
+        // 2) Stderr > 64 KiB trunca por linha sem encerrar e continua lendo próxima linha
+        let (mut escrita_err, leitura_err) = tokio::io::duplex(64 * 1024);
+        let task_err = iniciar_leitor_linha(
+            leitura_err,
+            "p-err".into(),
+            saida_tx,
+            ModoLeitor::Stderr,
+        );
+
+        let escritor_err = tokio::spawn(async move {
+            let longa = vec![b'e'; 70 * 1024];
+            escrita_err.write_all(&longa).await.unwrap();
+            escrita_err.write_all(b"\nproxima\n").await.unwrap();
+        });
+
+        match saida_rx.recv().await.unwrap() {
+            MensagemDoComputador::Stderr { linha, .. } => {
+                assert_eq!(linha.len(), TETO_LINHA_STDERR_BYTES);
+            }
+            outro => panic!("esperava Stderr truncado, veio {outro:?}"),
+        }
+        match saida_rx.recv().await.unwrap() {
+            MensagemDoComputador::Stderr { linha, .. } => {
+                assert_eq!(linha, "proxima");
+            }
+            outro => panic!("esperava segunda linha de Stderr, veio {outro:?}"),
+        }
+        task_err.await.unwrap();
+        escritor_err.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cotas_processo_id_filas_uploads_leituras_arquivo_e_plugin() {
+        let (raiz, _pastas, ger, mut rx) = criar_gerenciador_teste("cotas");
+        let ger = ger.com_rede_para_teste(Ok(()));
+
+        // 1) processo_id: no máximo 64 caracteres [A-Za-z0-9-]
+        for invalido in ["", "p_1", "a/b", "..", &"a".repeat(65)] {
+            ger.tratar(MensagemParaOComputador::Abrir {
+                processo_id: invalido.into(),
+                versao_do_claude: "2.1.332".into(),
+                args: vec![],
+                env: BTreeMap::new(),
+                cwd: "ag1/cli1".into(),
+            })
+            .await;
+            assert!(
+                matches!(
+                    rx.recv().await.unwrap(),
+                    MensagemDoComputador::Falha {
+                        motivo: MotivoDaFalhaNoComputador::Politica,
+                        ..
+                    }
+                ),
+                "esperava Politica para processo_id '{invalido}'"
+            );
+        }
+        let id_64 = "A".repeat(64);
+        assert!(validar_processo_id(&id_64).is_ok());
+
+        // 2) filas_pendentes: no máximo 8 ids e 32 MiB somados
+        for i in 0..8 {
+            ger.enfileirar_stdin(&format!("id-{i}"), ItemDeStdin::Dados("ok\n".into()))
+                .await;
+        }
+        ger.enfileirar_stdin("id-8", ItemDeStdin::Dados("excesso\n".into()))
+            .await;
+        {
+            let guarda = ger.estado.lock().await;
+            assert_eq!(guarda.filas_pendentes.por_id.len(), 8);
+            assert!(!guarda.filas_pendentes.por_id.contains_key("id-8"));
+        }
+        let grande_20m = "x".repeat(20 * 1024 * 1024);
+        ger.enfileirar_stdin("id-0", ItemDeStdin::Dados(grande_20m.clone()))
+            .await;
+        ger.enfileirar_stdin("id-1", ItemDeStdin::Dados(grande_20m))
+            .await;
+        {
+            let guarda = ger.estado.lock().await;
+            assert!(guarda.filas_pendentes.total_bytes <= MAX_BYTES_FILA_PENDENTE);
+            assert_eq!(guarda.filas_pendentes.por_id.get("id-1").unwrap().0.len(), 1);
+        }
+
+        // 3) uploads <= 4 e leituras <= 4 simultâneos por processo
+        ger.inserir_ativo_para_teste("p-cotas", "ag/cli").await;
+        for i in 0..4 {
+            ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "p-cotas".into(),
+                pedido_id: format!("up-{i}"),
+                caminho: format!("f{i}.txt"),
+                modo: ModoArquivoDoCwd::SeAusente,
+                bytes: 6,
+                sha256: sha256_hex_de_bytes(b"abcdef"),
+                sha256_anterior: None,
+                parte: 0,
+                partes: 2,
+                base64: STANDARD.encode(b"abc"),
+            })
+            .await;
+        }
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p-cotas".into(),
+            pedido_id: "up-4".into(),
+            caminho: "f4.txt".into(),
+            modo: ModoArquivoDoCwd::SeAusente,
+            bytes: 6,
+            sha256: sha256_hex_de_bytes(b"abcdef"),
+            sha256_anterior: None,
+            parte: 0,
+            partes: 2,
+            base64: STANDARD.encode(b"abc"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "up-4"
+        ));
+
+        // Leituras simultâneas: ocupa as 4 permissões e verifica recusa da 5ª
+        let transf = {
+            let guarda = ger.estado.lock().await;
+            Arc::clone(&guarda.ativos.get("p-cotas").unwrap().transferencias)
+        };
+        let p1 = Arc::clone(&transf.leituras_semaforo).try_acquire_owned().unwrap();
+        let p2 = Arc::clone(&transf.leituras_semaforo).try_acquire_owned().unwrap();
+        let p3 = Arc::clone(&transf.leituras_semaforo).try_acquire_owned().unwrap();
+        let p4 = Arc::clone(&transf.leituras_semaforo).try_acquire_owned().unwrap();
+        ger.tratar(MensagemParaOComputador::LerCwd {
+            processo_id: "p-cotas".into(),
+            pedido_id: "ler-5".into(),
+            caminho: "x.txt".into(),
+            bytes: 1,
+            sha256: sha256_hex_de_bytes(b"x"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ler-5"
+        ));
+        drop((p1, p2, p3, p4));
+
+        // 4) arquivo <= 256 MiB por processo
+        {
+            let mut guarda = ger.estado.lock().await;
+            guarda
+                .bytes_arquivo_processo
+                .insert("p-arq".into(), TETO_ARQUIVO_PROCESSO_BYTES - 2);
+        }
+        assert!(ger
+            .tratar_arquivo("p-arq", "a.txt", 0, 1, &STANDARD.encode(b"ok"))
+            .await
+            .is_ok());
+        assert!(ger
+            .tratar_arquivo("p-arq", "b.txt", 0, 1, &STANDARD.encode(b"x"))
+            .await
+            .is_err());
+
+        // 5) plugin <= 64 MiB por hash e <= 20 em montagem
+        {
+            let mut guarda = ger.estado.lock().await;
+            guarda.plugins_em_montagem.insert(
+                "h-cheio".into(),
+                MontagemPlugin {
+                    total_bytes: TETO_PLUGIN_HASH_BYTES - 1,
+                    parciais: HashMap::new(),
+                },
+            );
+        }
+        assert!(ger
+            .tratar_plugin("h-cheio", "a.txt", 0, 1, &STANDARD.encode(b"ab"))
+            .await
+            .is_err());
+        for i in 1..20 {
+            ger.tratar_plugin(&format!("h-{i}"), "p.json", 0, 1, &STANDARD.encode(b"{}"))
+                .await
+                .unwrap();
+        }
+        assert!(ger
+            .tratar_plugin("h-20", "p.json", 0, 1, &STANDARD.encode(b"{}"))
+            .await
+            .is_err());
+        ger.tratar_plugin_pronto("h-1").await.unwrap();
+        assert!(ger
+            .tratar_plugin("h-20", "p.json", 0, 1, &STANDARD.encode(b"{}"))
+            .await
+            .is_ok());
+
+        ger.matar_todos().await;
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn link_plantado_no_config_recusado_em_arquivo_e_abrir() {
+        let raiz = nova_pasta_teste_proc("link_config");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        preparar_claude_cmd_teste(&pastas, "2.1.332");
+        preparar_terminal_teste(&pastas);
+
+        let (iso, _nomes) = criar_isolamento_teste("link", &pastas, 2);
+        let vagas_iniciais = iso.vagas_livres();
+
+        let fora = raiz.join("alvo_fora");
+        std::fs::create_dir_all(&fora).unwrap();
+        std::fs::write(fora.join("preservar.txt"), b"seguro").unwrap();
+
+        // 1) Junction plantada dentro de processos/<id>/config recusa tratar_arquivo
+        let p_arq = pastas.para_processo("p-link-arq").unwrap();
+        p_arq.criar().unwrap();
+        let junction_sub = p_arq.config.join("projects");
+        let status = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&junction_sub)
+            .arg(&fora)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J deve criar junction no teste");
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Ok(iso)),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_rede_para_teste(Ok(()));
+
+        let err_arq = ger
+            .tratar_arquivo(
+                "p-link-arq",
+                "projects/escape.txt",
+                0,
+                1,
+                &STANDARD.encode(b"invasao"),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err_arq.is_empty());
+        assert!(!fora.join("escape.txt").exists());
+        assert!(fora.join("preservar.txt").is_file());
+
+        // 2) Junction plantada no próprio config recusa Abrir e apaga sem seguir o link
+        let p_abr = pastas.para_processo("p-link-abr").unwrap();
+        std::fs::create_dir_all(&p_abr.raiz).unwrap();
+        let status2 = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&p_abr.config)
+            .arg(&fora)
+            .status()
+            .unwrap();
+        assert!(status2.success());
+
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-link-abr".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![],
+            env: env_portao_valido(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::Falha {
+                processo_id,
+                motivo: MotivoDaFalhaNoComputador::Politica,
+                ..
+            } if processo_id == "p-link-abr"
+        ));
+        assert!(!p_abr.raiz.exists());
+        assert!(fora.join("preservar.txt").is_file());
+        assert_eq!(
+            ger.isolamento.as_ref().as_ref().unwrap().vagas_livres(),
+            vagas_iniciais
+        );
+
+        let _ = p_arq.apagar();
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn vaga_devolvida_em_erro_em_cada_etapa() {
+        let raiz = nova_pasta_teste_proc("vaga_erro");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        preparar_terminal_teste(&pastas);
+
+        let (iso, _nomes) = criar_isolamento_teste("vaga", &pastas, 2);
+        let vagas_iniciais = iso.vagas_livres();
+        let (tx, mut rx) = mpsc::channel(16);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Ok(iso)),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_rede_para_teste(Ok(()));
+
+        // Etapa 1: falha antes de reservar (ClaudeAusente)
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-e1".into(),
+            versao_do_claude: "9.9.9".into(),
+            args: vec![],
+            env: env_portao_valido(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::Falha {
+                motivo: MotivoDaFalhaNoComputador::ClaudeAusente,
+                ..
+            }
+        ));
+        assert_eq!(
+            ger.isolamento.as_ref().as_ref().unwrap().vagas_livres(),
+            vagas_iniciais
+        );
+
+        // Etapa 2: erro em vaga.abrir() (claude.exe inválido com sha256 válido)
+        preparar_claude_teste(&pastas, "2.1.332", b"binario-invalido-nao-pe");
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-e2".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![],
+            env: env_portao_valido(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::Falha {
+                processo_id,
+                motivo: MotivoDaFalhaNoComputador::Erro,
+                ..
+            } if processo_id == "p-e2"
+        ));
+        assert!(!pastas.processos.join("p-e2").exists());
+        assert_eq!(
+            ger.isolamento.as_ref().as_ref().unwrap().vagas_livres(),
+            vagas_iniciais
+        );
+
+        // Etapa 3: erro em vaga.conceder() (junction plantada em perfil antes do Abrir)
+        preparar_claude_cmd_teste(&pastas, "2.1.332");
+        let p_e3 = pastas.para_processo("p-e3").unwrap();
+        std::fs::create_dir_all(&p_e3.raiz).unwrap();
+        let alvo = raiz.join("alvo_perfil");
+        std::fs::create_dir_all(&alvo).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&p_e3.perfil)
+            .arg(&alvo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-e3".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![],
+            env: env_portao_valido(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::Falha {
+                processo_id,
+                motivo: MotivoDaFalhaNoComputador::Politica,
+                ..
+            } if processo_id == "p-e3"
+        ));
+        assert!(!p_e3.raiz.exists());
+        assert!(alvo.exists());
+        assert_eq!(
+            ger.isolamento.as_ref().as_ref().unwrap().vagas_livres(),
+            vagas_iniciais
+        );
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn processo_real_com_arquivo_config_e_neto_segurando_stdout_emite_saiu_e_limpa() {
+        let raiz = nova_pasta_teste_proc("neto_stdout");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        preparar_claude_cmd_teste(&pastas, "2.1.332");
+        preparar_terminal_teste(&pastas);
+
+        let (iso, _nomes) = criar_isolamento_teste("neto", &pastas, 2);
+        let vagas_iniciais = iso.vagas_livres();
+        let (tx, mut rx) = mpsc::channel(64);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Ok(iso)),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_rede_para_teste(Ok(()));
+
+        // Arquivo enviado antes do abrir grava somente no config do processo.
+        ger.tratar(MensagemParaOComputador::Arquivo {
+            processo_id: "p-neto".into(),
+            caminho: "projects/c/sessao.jsonl".into(),
+            parte: 0,
+            partes: 1,
+            base64: STANDARD.encode(b"CONTEUDO_CONFIG_OK"),
+        })
+        .await;
+        let arq_config = pastas
+            .para_processo("p-neto")
+            .unwrap()
+            .config
+            .join("projects")
+            .join("c")
+            .join("sessao.jsonl");
+        assert_eq!(std::fs::read(&arq_config).unwrap(), b"CONTEUDO_CONFIG_OK");
+
+        // Inicia processo que lê o config próprio, gera neto segurando stdout e sai imediatamente.
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-neto".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![
+                "/d".into(),
+                "/c".into(),
+                "type".into(),
+                r"%CLAUDE_CONFIG_DIR%\projects\c\sessao.jsonl".into(),
+                "&".into(),
+                "start".into(),
+                "/b".into(),
+                "cmd".into(),
+                "/d".into(),
+                "/c".into(),
+                "set".into(),
+                "/p".into(),
+                "_=".into(),
+                "&".into(),
+                "echo".into(),
+                "PAI_FIM".into(),
+                "&".into(),
+                "rem".into(),
+            ],
+            env: env_portao_valido(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+
+        let esperado_config = pastas.para_processo("p-neto").unwrap().config;
+        match rx.recv().await.unwrap() {
+            MensagemDoComputador::Aberto {
+                processo_id,
+                config_dir,
+                ..
+            } => {
+                assert_eq!(processo_id, "p-neto");
+                assert_eq!(PathBuf::from(config_dir), esperado_config);
+            }
+            outro => panic!("esperava Aberto, veio {outro:?}"),
+        }
+
+        let mut viu_config = false;
+        let mut viu_saiu = false;
+        let inicio = Instant::now();
+        while !viu_saiu {
+            let msg = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+                .await
+                .expect("Saiu não pode travar por neto segurando stdout")
+                .unwrap();
+            match msg {
+                MensagemDoComputador::Stdout { linha, .. } => {
+                    if linha.contains("CONTEUDO_CONFIG_OK") {
+                        viu_config = true;
+                    }
+                }
+                MensagemDoComputador::Saiu { processo_id, .. } => {
+                    assert_eq!(processo_id, "p-neto");
+                    viu_saiu = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(viu_config, "processo deveria ler seu próprio config");
+        assert!(
+            inicio.elapsed() < Duration::from_secs(8),
+            "fechar_job deveria encerrar o neto rapidamente"
+        );
+        assert!(!pastas.processos.join("p-neto").exists());
+        assert_eq!(
+            ger.isolamento.as_ref().as_ref().unwrap().vagas_livres(),
+            vagas_iniciais
+        );
+        assert_eq!(ger.contagem(), 0);
+
+        // Arquivo enviado após saída deve ser recusado.
+        assert!(ger
+            .tratar_arquivo("p-neto", "tarde.txt", 0, 1, &STANDARD.encode(b"x"))
+            .await
+            .is_err());
+        assert!(!pastas.processos.join("p-neto").exists());
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn matar_todos_encerra_arvore_limpa_pastas_e_devolve_vaga() {
+        let raiz = nova_pasta_teste_proc("matar_todos_real");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        preparar_claude_cmd_teste(&pastas, "2.1.332");
+        preparar_terminal_teste(&pastas);
+
+        let (iso, _nomes) = criar_isolamento_teste("matar", &pastas, 2);
+        let vagas_iniciais = iso.vagas_livres();
+        let (tx, mut rx) = mpsc::channel(32);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Ok(iso)),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_rede_para_teste(Ok(()));
+
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-vivo".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![
+                "/d".into(),
+                "/c".into(),
+                "echo".into(),
+                "VIVO".into(),
+                "&".into(),
+                "set".into(),
+                "/p".into(),
+                "_=".into(),
+                "&".into(),
+                "rem".into(),
+            ],
+            env: env_portao_valido(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::Aberto { processo_id, .. } if processo_id == "p-vivo"
+        ));
+
+        ger.matar_todos().await;
+
+        assert!(!pastas.processos.join("p-vivo").exists());
+        assert_eq!(
+            ger.isolamento.as_ref().as_ref().unwrap().vagas_livres(),
+            vagas_iniciais
+        );
+        assert_eq!(ger.contagem(), 0);
+
         let _ = std::fs::remove_dir_all(&raiz);
     }
 }
