@@ -2,7 +2,9 @@ param(
     [switch]$Remover
 )
 
+$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
 $ErrorActionPreference = 'Stop'
+Import-Module "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\NetSecurity\NetSecurity.psd1" -ErrorAction Stop
 
 $Grupo = 'Haxys Flow - agente isolado'
 
@@ -29,20 +31,44 @@ $EnderecosLocais = @(
     'ff00::/8'
 )
 
-Get-NetFirewallRule -Group $Grupo -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop
-
 if ($Remover) {
+    Get-NetFirewallRule -Group $Grupo -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop
     exit 0
 }
 
-foreach ($Sid in $Sids) {
-    New-NetFirewallRule `
-        -DisplayName $Grupo `
-        -Group $Grupo `
-        -Direction Outbound `
-        -Action Block `
-        -Profile Any `
-        -Package $Sid `
-        -RemoteAddress $EnderecosLocais `
-        -ErrorAction Stop | Out-Null
+function Set-OrCreateFirewallRule {
+    param(
+        [string]$RuleName,
+        [string]$Sid,
+        [string[]]$RemoteAddress
+    )
+
+    $params = @{
+        Direction     = 'Outbound'
+        Action        = 'Block'
+        Profile       = 'Any'
+        Package       = $Sid
+        RemoteAddress = $RemoteAddress
+    }
+    if (Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue) {
+        Set-NetFirewallRule -Name $RuleName -NewDisplayName $Grupo -Enabled True @params -ErrorAction Stop
+    } else {
+        New-NetFirewallRule -Name $RuleName -DisplayName $Grupo -Group $Grupo @params -ErrorAction Stop | Out-Null
+    }
 }
+
+for ($i = 0; $i -lt $Sids.Count; $i++) {
+    $NomeRegra = "HaxysFlow-Agente-$($i + 1)"
+    $Sid = $Sids[$i]
+    try {
+        Set-OrCreateFirewallRule -RuleName $NomeRegra -Sid $Sid -RemoteAddress ($EnderecosLocais + 'LocalSubnet')
+        Remove-NetFirewallRule -Name "$NomeRegra-LocalSubnet" -ErrorAction SilentlyContinue
+    } catch {
+        Set-OrCreateFirewallRule -RuleName $NomeRegra -Sid $Sid -RemoteAddress $EnderecosLocais
+        Set-OrCreateFirewallRule -RuleName "$NomeRegra-LocalSubnet" -Sid $Sid -RemoteAddress 'LocalSubnet'
+    }
+}
+
+Get-NetFirewallRule -Group $Grupo -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notmatch '^HaxysFlow-Agente-[1-6](-LocalSubnet)?$' } |
+    Remove-NetFirewallRule -ErrorAction Stop
