@@ -8,15 +8,16 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::process::Command;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::time::Instant;
 
 use super::pastas::{self, Pastas};
@@ -33,11 +34,24 @@ const PLATAFORMA_WINDOWS: &str = "win32-x64";
 const ASSINANTE_ESPERADO: &str = "Anthropic";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const INTERVALO_NOVA_TENTATIVA: Duration = Duration::from_secs(5 * 60);
+const ESPACO_MINIMO_LIVRE_BYTES: u64 = 1536 * 1024 * 1024;
+const INTERVALOS_NOVA_TENTATIVA_SEG: [u64; 4] = [60, 5 * 60, 15 * 60, 30 * 60];
 const TIMEOUT_MANIFESTO: Duration = Duration::from_secs(30);
 const TIMEOUT_CONEXAO: Duration = Duration::from_secs(30);
 const TIMEOUT_PEDACO: Duration = Duration::from_secs(60);
 const TIMEOUT_AUTHENTICODE: Duration = Duration::from_secs(30);
+
+const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
+const WIN32_ERROR_HANDLE_DISK_FULL: i32 = 39;
+const WIN32_ERROR_DISK_FULL: i32 = 112;
+const WIN32_ERROR_VIRUS_INFECTED: i32 = 225;
+const WIN32_ERROR_VIRUS_DELETED: i32 = 226;
+
+static CONTADOR_JITTER: AtomicU64 = AtomicU64::new(1);
+static ESTADO_GLOBAL_CLAUDE: OnceLock<EstadoGlobalClaude> = OnceLock::new();
+
+#[cfg(test)]
+static TRAVA_GLOBAL_TESTE: Mutex<()> = Mutex::new(());
 
 /// Metadados da plataforma `win32-x64` lidos do `manifest.json` oficial.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -67,24 +81,205 @@ struct RespostaAuthenticode {
     subject: Option<String>,
 }
 
+struct EstadoGlobalClaude {
+    pronto_tx: watch::Sender<bool>,
+    ultimo_erro: Mutex<Option<String>>,
+    cancelar_tx: watch::Sender<u64>,
+    cancelar_seq: AtomicU64,
+}
+
+impl EstadoGlobalClaude {
+    fn novo() -> Self {
+        let (pronto_tx, _) = watch::channel(false);
+        let (cancelar_tx, _) = watch::channel(0u64);
+        Self {
+            pronto_tx,
+            ultimo_erro: Mutex::new(None),
+            cancelar_tx,
+            cancelar_seq: AtomicU64::new(0),
+        }
+    }
+
+    fn marcar_pronto(&self, pronto: bool) {
+        self.pronto_tx.send_if_modified(|atual| {
+            if *atual == pronto {
+                false
+            } else {
+                *atual = pronto;
+                true
+            }
+        });
+    }
+
+    fn definir_erro(&self, erro: Option<String>) {
+        if let Ok(mut g) = self.ultimo_erro.lock() {
+            *g = erro;
+        }
+    }
+
+    fn cancelar(&self) {
+        let seq = self.cancelar_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let _ = self.cancelar_tx.send(seq);
+    }
+
+    fn geracao_cancelamento(&self) -> u64 {
+        self.cancelar_seq.load(Ordering::SeqCst)
+    }
+
+    fn cancelar_rx(&self) -> watch::Receiver<u64> {
+        self.cancelar_tx.subscribe()
+    }
+}
+
+fn estado_global() -> &'static EstadoGlobalClaude {
+    ESTADO_GLOBAL_CLAUDE.get_or_init(EstadoGlobalClaude::novo)
+}
+
+/// Canal reativo que sinaliza `true` quando a versão alvo do Claude passa a pronta.
+pub fn ficou_pronto() -> watch::Receiver<bool> {
+    estado_global().pronto_tx.subscribe()
+}
+
+/// Último erro legível ocorrido durante o download ou verificação do Claude, se houver.
+pub fn ultimo_erro() -> Option<String> {
+    estado_global()
+        .ultimo_erro
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+/// Cancela tentativas em andamento ou agendadas de download do Claude.
+pub fn cancelar() {
+    estado_global().cancelar();
+}
+
 #[derive(Default)]
 struct EstadoTentativas {
     versao_alvo: Option<String>,
-    ultima_falha: Option<(String, Instant)>,
-    agendada: Option<String>,
+    falhas_consecutivas: u32,
+    proxima_tentativa_em: Option<Instant>,
+    ultimo_erro: Option<String>,
+    retentativa_ativa: bool,
+    geracao: u64,
+    cancelar_tx: Option<watch::Sender<bool>>,
+}
+
+struct CoordenadorInterno {
+    trava: AsyncMutex<()>,
+    tentativas: Mutex<EstadoTentativas>,
+    pronto_tx: watch::Sender<bool>,
+    intervalos_base: Vec<Duration>,
+    usar_jitter: bool,
+    vincular_global: bool,
 }
 
 /// Serializa downloads e evita laço apertado de tentativas em falhas.
 pub(crate) struct CoordenadorDeDownload {
-    trava: AsyncMutex<()>,
-    tentativas: Mutex<EstadoTentativas>,
+    inner: Arc<CoordenadorInterno>,
 }
 
 impl Default for CoordenadorDeDownload {
     fn default() -> Self {
-        Self {
-            trava: AsyncMutex::new(()),
-            tentativas: Mutex::new(EstadoTentativas::default()),
+        Self::new_interno(intervalos_padrao(), true, true)
+    }
+}
+
+struct GuardaFimRetentativa {
+    inner: Arc<CoordenadorInterno>,
+    geracao: u64,
+}
+
+impl Drop for GuardaFimRetentativa {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.inner.tentativas.lock() {
+            if g.geracao == self.geracao {
+                g.retentativa_ativa = false;
+                g.cancelar_tx = None;
+            }
+        }
+    }
+}
+
+fn intervalos_padrao() -> Vec<Duration> {
+    INTERVALOS_NOVA_TENTATIVA_SEG
+        .iter()
+        .copied()
+        .map(Duration::from_secs)
+        .collect()
+}
+
+fn intervalo_base_para_falha(intervalos: &[Duration], falhas_consecutivas: u32) -> Duration {
+    if intervalos.is_empty() {
+        return Duration::from_secs(INTERVALOS_NOVA_TENTATIVA_SEG[0]);
+    }
+    let indice = (falhas_consecutivas.saturating_sub(1) as usize).min(intervalos.len() - 1);
+    intervalos[indice]
+}
+
+fn misturar_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn aplicar_jitter(base: Duration, semente: u64) -> Duration {
+    let ms = base.as_millis();
+    if ms == 0 {
+        return base;
+    }
+    let fator = 900_u128 + (misturar_u64(semente) % 201) as u128;
+    let ajustado_ms = ((ms * fator) / 1000).max(1);
+    Duration::from_millis(u64::try_from(ajustado_ms).unwrap_or(u64::MAX))
+}
+
+fn nova_semente_jitter() -> u64 {
+    let seq = CONTADOR_JITTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ seq.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (std::process::id() as u64)
+}
+
+async fn esperar_cancelamento_local_ou_global(
+    local_rx: &mut watch::Receiver<bool>,
+    global_rx: Option<(&mut watch::Receiver<u64>, u64)>,
+) {
+    if *local_rx.borrow() {
+        return;
+    }
+    match global_rx {
+        Some((g_rx, g_inicial)) => {
+            if *g_rx.borrow() != g_inicial {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    res = local_rx.changed() => {
+                        match res {
+                            Ok(()) if *local_rx.borrow() => return,
+                            Ok(()) => {}
+                            Err(_) => return,
+                        }
+                    }
+                    res = g_rx.changed() => {
+                        match res {
+                            Ok(()) if *g_rx.borrow() != g_inicial => return,
+                            Ok(()) => {}
+                            Err(_) => return,
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            while local_rx.changed().await.is_ok() {
+                if *local_rx.borrow() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -92,83 +287,423 @@ impl Default for CoordenadorDeDownload {
 enum DecisaoExclusiva {
     JaPronto,
     EmEspera,
+    Cancelado,
     Executado,
 }
 
-impl CoordenadorDeDownload {
-    fn registrar_alvo(&self, versao: &str) {
+impl CoordenadorInterno {
+    fn calcular_espera(&self, falhas_consecutivas: u32) -> Duration {
+        let base = intervalo_base_para_falha(&self.intervalos_base, falhas_consecutivas);
+        if self.usar_jitter {
+            aplicar_jitter(base, nova_semente_jitter())
+        } else {
+            base
+        }
+    }
+
+    fn marcar_pronto(&self, pronto: bool) {
+        self.pronto_tx.send_if_modified(|atual| {
+            if *atual == pronto {
+                false
+            } else {
+                *atual = pronto;
+                true
+            }
+        });
+        if self.vincular_global {
+            estado_global().marcar_pronto(pronto);
+        }
+    }
+
+    fn definir_ultimo_erro(&self, erro: Option<String>) {
         if let Ok(mut g) = self.tentativas.lock() {
+            g.ultimo_erro = erro.clone();
+        }
+        if self.vincular_global {
+            estado_global().definir_erro(erro);
+        }
+    }
+
+    fn eh_versao_alvo_e_geracao(&self, versao: &str, geracao: u64) -> bool {
+        self.tentativas
+            .lock()
+            .map(|g| g.versao_alvo.as_deref() == Some(versao) && g.geracao == geracao)
+            .unwrap_or(false)
+    }
+
+    fn cancelado(&self, versao: &str, geracao: u64, global_inicial: u64) -> bool {
+        if self.vincular_global && estado_global().geracao_cancelamento() != global_inicial {
+            return true;
+        }
+        !self.eh_versao_alvo_e_geracao(versao, geracao)
+    }
+
+    fn registrar_sucesso(&self, versao: &str, geracao: u64) -> bool {
+        let mut g = self.tentativas.lock().unwrap_or_else(|e| e.into_inner());
+        if g.versao_alvo.as_deref() != Some(versao) || g.geracao != geracao {
+            return false;
+        }
+        g.falhas_consecutivas = 0;
+        g.proxima_tentativa_em = None;
+        g.ultimo_erro = None;
+        g.retentativa_ativa = false;
+        if let Some(tx) = g.cancelar_tx.take() {
+            let _ = tx.send(true);
+        }
+        drop(g);
+        if self.vincular_global {
+            estado_global().definir_erro(None);
+        }
+        self.marcar_pronto(true);
+        true
+    }
+}
+
+impl CoordenadorDeDownload {
+    fn new_interno(intervalos_base: Vec<Duration>, usar_jitter: bool, vincular_global: bool) -> Self {
+        let (pronto_tx, _) = watch::channel(false);
+        Self {
+            inner: Arc::new(CoordenadorInterno {
+                trava: AsyncMutex::new(()),
+                tentativas: Mutex::new(EstadoTentativas::default()),
+                pronto_tx,
+                intervalos_base,
+                usar_jitter,
+                vincular_global,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn novo_para_teste(intervalos_base: Vec<Duration>, usar_jitter: bool) -> Self {
+        Self::new_interno(intervalos_base, usar_jitter, false)
+    }
+
+    pub(crate) fn ficou_pronto(&self) -> watch::Receiver<bool> {
+        self.inner.pronto_tx.subscribe()
+    }
+
+    pub(crate) fn ultimo_erro(&self) -> Option<String> {
+        self.inner
+            .tentativas
+            .lock()
+            .ok()
+            .and_then(|g| g.ultimo_erro.clone())
+    }
+
+    pub(crate) fn cancelar(&self) {
+        let mut g = self.inner.tentativas.lock().unwrap_or_else(|e| e.into_inner());
+        g.geracao = g.geracao.wrapping_add(1);
+        g.retentativa_ativa = false;
+        g.proxima_tentativa_em = None;
+        g.falhas_consecutivas = 0;
+        if let Some(tx) = g.cancelar_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn registrar_erro_invalido(&self, motivo: String) {
+        self.inner.marcar_pronto(false);
+        self.inner.definir_ultimo_erro(Some(motivo));
+    }
+
+    fn preparar_alvo(&self, versao: &str) -> u64 {
+        let mut g = self.inner.tentativas.lock().unwrap_or_else(|e| e.into_inner());
+        if g.versao_alvo.as_deref() != Some(versao) {
             g.versao_alvo = Some(versao.to_string());
+            g.falhas_consecutivas = 0;
+            g.proxima_tentativa_em = None;
+            g.ultimo_erro = None;
+            g.retentativa_ativa = false;
+            g.geracao = g.geracao.wrapping_add(1);
+            if let Some(tx) = g.cancelar_tx.take() {
+                let _ = tx.send(true);
+            }
+            let ger = g.geracao;
+            drop(g);
+            if self.inner.vincular_global {
+                estado_global().definir_erro(None);
+            }
+            self.inner.marcar_pronto(false);
+            ger
+        } else {
+            g.geracao
         }
     }
 
     fn em_espera_de_falha(&self, versao: &str) -> bool {
-        let Ok(g) = self.tentativas.lock() else {
+        let Ok(g) = self.inner.tentativas.lock() else {
             return false;
         };
-        match &g.ultima_falha {
-            Some((v, instante)) if v == versao => instante.elapsed() < INTERVALO_NOVA_TENTATIVA,
-            _ => false,
-        }
-    }
-
-    fn registrar_falha_e_agendar(&self, versao: &str) -> bool {
-        let Ok(mut g) = self.tentativas.lock() else {
-            return false;
-        };
-        g.ultima_falha = Some((versao.to_string(), Instant::now()));
-        if g.agendada.as_deref() == Some(versao) {
+        if g.versao_alvo.as_deref() != Some(versao) {
             return false;
         }
-        g.agendada = Some(versao.to_string());
-        true
+        g.retentativa_ativa
+            || matches!(g.proxima_tentativa_em, Some(instante) if instante > Instant::now())
     }
 
-    fn limpar_falha(&self, versao: &str) {
-        if let Ok(mut g) = self.tentativas.lock() {
-            if g.ultima_falha.as_ref().is_some_and(|(v, _)| v == versao) {
-                g.ultima_falha = None;
-            }
-        }
-    }
-
-    fn limpar_agendamento_se(&self, versao: &str) {
-        if let Ok(mut g) = self.tentativas.lock() {
-            if g.agendada.as_deref() == Some(versao) {
-                g.agendada = None;
-            }
-        }
-    }
-
-    fn eh_versao_alvo(&self, versao: &str) -> bool {
-        self.tentativas
-            .lock()
-            .map(|g| g.versao_alvo.as_deref() == Some(versao))
-            .unwrap_or(false)
-    }
-
-    /// Executa `acao` sob trava exclusiva, pulando se já pronto ou em espera de falha.
-    async fn executar_exclusivo<F, Fut>(
+    async fn garantir_com<P, A, Fut, I, IFut, S, SFut, E, EFut>(
         &self,
         versao: &str,
-        ja_pronto: impl Fn() -> bool,
-        acao: F,
+        ja_pronto: P,
+        acao: A,
+        ao_iniciar: I,
+        ao_sucesso: S,
+        ao_falha: E,
     ) -> DecisaoExclusiva
     where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = ()>,
+        P: Fn() -> bool + Send + Sync + 'static,
+        A: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+        I: Fn() -> IFut + Send + Sync + 'static,
+        IFut: Future<Output = ()> + Send + 'static,
+        S: Fn() -> SFut + Send + Sync + 'static,
+        SFut: Future<Output = ()> + Send + 'static,
+        E: Fn(String) -> EFut + Send + Sync + 'static,
+        EFut: Future<Output = ()> + Send + 'static,
     {
-        self.registrar_alvo(versao);
-        let _guarda = self.trava.lock().await;
+        let ja_pronto = Arc::new(ja_pronto);
+        let acao = Arc::new(acao);
+        let ao_iniciar = Arc::new(ao_iniciar);
+        let ao_sucesso = Arc::new(ao_sucesso);
+        let ao_falha = Arc::new(ao_falha);
+
+        let geracao_inicial = self.preparar_alvo(versao);
+        let global_inicial = if self.inner.vincular_global {
+            estado_global().geracao_cancelamento()
+        } else {
+            0
+        };
+
+        let _guarda = self.inner.trava.lock().await;
+        if self.inner.cancelado(versao, geracao_inicial, global_inicial) {
+            return DecisaoExclusiva::Cancelado;
+        }
         if ja_pronto() {
-            self.limpar_falha(versao);
+            self.inner.registrar_sucesso(versao, geracao_inicial);
             return DecisaoExclusiva::JaPronto;
         }
+        self.inner.marcar_pronto(false);
+
         if self.em_espera_de_falha(versao) {
             return DecisaoExclusiva::EmEspera;
         }
-        acao().await;
-        DecisaoExclusiva::Executado
+
+        let mut cancelar_rx = {
+            let mut g = self.inner.tentativas.lock().unwrap_or_else(|e| e.into_inner());
+            if g.versao_alvo.as_deref() != Some(versao) || g.geracao != geracao_inicial {
+                return DecisaoExclusiva::Cancelado;
+            }
+            let (tx, rx) = watch::channel(false);
+            if let Some(anterior) = g.cancelar_tx.replace(tx) {
+                let _ = anterior.send(true);
+            }
+            rx
+        };
+
+        let mut global_rx = if self.inner.vincular_global {
+            Some(estado_global().cancelar_rx())
+        } else {
+            None
+        };
+
+        ao_iniciar().await;
+
+        let resultado = tokio::select! {
+            biased;
+            _ = esperar_cancelamento_local_ou_global(
+                &mut cancelar_rx,
+                global_rx.as_mut().map(|r| (r, global_inicial)),
+            ) => {
+                return DecisaoExclusiva::Cancelado;
+            }
+            res = acao() => res,
+        };
+
+        match resultado {
+            Ok(()) => {
+                if self.inner.cancelado(versao, geracao_inicial, global_inicial) {
+                    return DecisaoExclusiva::Cancelado;
+                }
+                if self.inner.registrar_sucesso(versao, geracao_inicial) {
+                    ao_sucesso().await;
+                }
+                DecisaoExclusiva::Executado
+            }
+            Err(motivo) => {
+                if self.inner.cancelado(versao, geracao_inicial, global_inicial)
+                    || *cancelar_rx.borrow()
+                {
+                    return DecisaoExclusiva::Cancelado;
+                }
+
+                ao_falha(motivo.clone()).await;
+
+                let spawn_info = {
+                    let mut g = self.inner.tentativas.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.versao_alvo.as_deref() != Some(versao)
+                        || g.geracao != geracao_inicial
+                        || *cancelar_rx.borrow()
+                    {
+                        return DecisaoExclusiva::Cancelado;
+                    }
+                    g.falhas_consecutivas = g.falhas_consecutivas.saturating_add(1);
+                    g.ultimo_erro = Some(motivo.clone());
+                    let espera = self.inner.calcular_espera(g.falhas_consecutivas);
+                    g.proxima_tentativa_em = Some(Instant::now() + espera);
+                    if !g.retentativa_ativa {
+                        g.retentativa_ativa = true;
+                        let (retry_tx, retry_rx) = watch::channel(false);
+                        g.cancelar_tx = Some(retry_tx);
+                        Some((g.geracao, retry_rx))
+                    } else {
+                        None
+                    }
+                };
+                if self.inner.vincular_global {
+                    estado_global().definir_erro(Some(motivo));
+                }
+
+                if let Some((geracao_loop, mut retry_rx)) = spawn_info {
+                    let inner_clone = self.inner.clone();
+                    let versao_clone = versao.to_string();
+                    let ja_pronto_c = ja_pronto.clone();
+                    let acao_c = acao.clone();
+                    let ao_iniciar_c = ao_iniciar.clone();
+                    let ao_sucesso_c = ao_sucesso.clone();
+                    let ao_falha_c = ao_falha.clone();
+                    let mut global_rx_loop = if self.inner.vincular_global {
+                        Some(estado_global().cancelar_rx())
+                    } else {
+                        None
+                    };
+
+                    tokio::spawn(async move {
+                        let _guarda_fim = GuardaFimRetentativa {
+                            inner: inner_clone.clone(),
+                            geracao: geracao_loop,
+                        };
+
+                        loop {
+                            let espera = {
+                                let g = inner_clone
+                                    .tentativas
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if !g.retentativa_ativa
+                                    || g.versao_alvo.as_deref() != Some(versao_clone.as_str())
+                                    || g.geracao != geracao_loop
+                                {
+                                    break;
+                                }
+                                match g.proxima_tentativa_em {
+                                    Some(alvo) => alvo.saturating_duration_since(Instant::now()),
+                                    None => inner_clone
+                                        .calcular_espera(g.falhas_consecutivas.max(1)),
+                                }
+                            };
+
+                            tokio::select! {
+                                biased;
+                                _ = esperar_cancelamento_local_ou_global(
+                                    &mut retry_rx,
+                                    global_rx_loop.as_mut().map(|r| (r, global_inicial)),
+                                ) => break,
+                                _ = tokio::time::sleep(espera) => {}
+                            }
+
+                            if *retry_rx.borrow()
+                                || inner_clone.cancelado(
+                                    &versao_clone,
+                                    geracao_loop,
+                                    global_inicial,
+                                )
+                            {
+                                break;
+                            }
+
+                            let _trava = inner_clone.trava.lock().await;
+                            if *retry_rx.borrow()
+                                || inner_clone.cancelado(
+                                    &versao_clone,
+                                    geracao_loop,
+                                    global_inicial,
+                                )
+                            {
+                                break;
+                            }
+                            if ja_pronto_c() {
+                                if inner_clone.registrar_sucesso(&versao_clone, geracao_loop) {
+                                    ao_sucesso_c().await;
+                                }
+                                break;
+                            }
+
+                            ao_iniciar_c().await;
+
+                            let res = tokio::select! {
+                                biased;
+                                _ = esperar_cancelamento_local_ou_global(
+                                    &mut retry_rx,
+                                    global_rx_loop.as_mut().map(|r| (r, global_inicial)),
+                                ) => break,
+                                r = acao_c() => r,
+                            };
+
+                            match res {
+                                Ok(()) => {
+                                    if inner_clone.cancelado(
+                                        &versao_clone,
+                                        geracao_loop,
+                                        global_inicial,
+                                    ) {
+                                        break;
+                                    }
+                                    if inner_clone.registrar_sucesso(&versao_clone, geracao_loop) {
+                                        ao_sucesso_c().await;
+                                    }
+                                    break;
+                                }
+                                Err(novo_motivo) => {
+                                    if *retry_rx.borrow()
+                                        || inner_clone.cancelado(
+                                            &versao_clone,
+                                            geracao_loop,
+                                            global_inicial,
+                                        )
+                                    {
+                                        break;
+                                    }
+                                    ao_falha_c(novo_motivo.clone()).await;
+
+                                    let mut g = inner_clone
+                                        .tentativas
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if g.versao_alvo.as_deref() != Some(versao_clone.as_str())
+                                        || g.geracao != geracao_loop
+                                        || !g.retentativa_ativa
+                                    {
+                                        break;
+                                    }
+                                    g.falhas_consecutivas = g.falhas_consecutivas.saturating_add(1);
+                                    g.ultimo_erro = Some(novo_motivo.clone());
+                                    let prox =
+                                        inner_clone.calcular_espera(g.falhas_consecutivas);
+                                    g.proxima_tentativa_em = Some(Instant::now() + prox);
+                                    drop(g);
+                                    if inner_clone.vincular_global {
+                                        estado_global().definir_erro(Some(novo_motivo));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
+                DecisaoExclusiva::Executado
+            }
+        }
     }
 }
 
@@ -410,16 +945,45 @@ pub fn abrir_conferido(pastas: &Pastas, versao: &str) -> Result<ExeConferido, St
 #[cfg(windows)]
 mod os_impl {
     use std::fs::{File, OpenOptions};
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
 
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK,
+        GetDiskFreeSpaceExW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
+        FILE_TYPE_DISK,
     };
 
     use super::IdentidadeArquivo;
+
+    pub fn espaco_livre_na_unidade(caminho: &Path) -> Result<u64, String> {
+        let mut alvo = caminho.to_path_buf();
+        while !alvo.exists() {
+            let Some(pai) = alvo.parent() else {
+                break;
+            };
+            alvo = pai.to_path_buf();
+        }
+        let utf16: Vec<u16> = alvo
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut disponivel: u64 = 0;
+        unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(utf16.as_ptr()),
+                Some(&mut disponivel),
+                None,
+                None,
+            )
+        }
+        .map_err(|e| format!("falha ao consultar espaço livre em '{}': {e}", alvo.display()))?;
+        Ok(disponivel)
+    }
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -570,11 +1134,15 @@ mod os_impl {
 
 #[cfg(not(windows))]
 mod os_impl {
-    use std::fs::File;
+    use std::fs::{File, OpenOptions};
     use std::path::Path;
     use std::time::UNIX_EPOCH;
 
     use super::IdentidadeArquivo;
+
+    pub fn espaco_livre_na_unidade(_caminho: &Path) -> Result<u64, String> {
+        Ok(u64::MAX)
+    }
 
     pub fn verificar_diretorio_sem_reparse(caminho: &Path) -> Result<(), String> {
         let meta = std::fs::symlink_metadata(caminho)
@@ -705,117 +1273,234 @@ pub fn ler_manifesto_win32(json: &str) -> Result<PlataformaDoManifesto, String> 
     Ok(plat)
 }
 
+fn erro_reqwest_eh_sem_internet(err: &reqwest::Error) -> bool {
+    if err.is_connect() || err.is_timeout() {
+        return true;
+    }
+    let mut atual: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = atual {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+                    | ErrorKind::TimedOut
+                    | ErrorKind::AddrNotAvailable
+            ) {
+                return true;
+            }
+            if let Some(code) = io_err.raw_os_error() {
+                if matches!(
+                    code,
+                    10050 | 10051 | 10054 | 10060 | 10061 | 10064 | 10065 | 11001 | 11002
+                ) {
+                    return true;
+                }
+            }
+        }
+        atual = e.source();
+    }
+    if err.status().is_none() && err.is_request() {
+        let msg = err.to_string().to_ascii_lowercase();
+        if msg.contains("dns")
+            || msg.contains("resolve")
+            || msg.contains("network")
+            || msg.contains("unreachable")
+            || msg.contains("no such host")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn classificar_erro_reqwest(erro: &reqwest::Error) -> String {
+    if erro_reqwest_eh_sem_internet(erro) {
+        format!("Sem internet para baixar o Claude: {erro}")
+    } else {
+        format!("Falha ao baixar o Claude: {erro}")
+    }
+}
+
+fn erro_io_eh_disco_cheio(erro: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(erro.raw_os_error(), Some(28 | 122)) {
+        return true;
+    }
+    matches!(
+        erro.raw_os_error(),
+        Some(WIN32_ERROR_DISK_FULL | WIN32_ERROR_HANDLE_DISK_FULL)
+    )
+}
+
+fn erro_io_eh_antivirus(erro: &std::io::Error, contexto_antivirus: bool) -> bool {
+    if matches!(
+        erro.raw_os_error(),
+        Some(WIN32_ERROR_VIRUS_INFECTED | WIN32_ERROR_VIRUS_DELETED)
+    ) {
+        return true;
+    }
+    contexto_antivirus
+        && (erro.raw_os_error() == Some(WIN32_ERROR_ACCESS_DENIED)
+            || erro.kind() == ErrorKind::PermissionDenied)
+}
+
+fn classificar_erro_io(acao: &str, erro: &std::io::Error, contexto_antivirus: bool) -> String {
+    if erro_io_eh_antivirus(erro, contexto_antivirus) {
+        format!("O antivírus bloqueou ao {acao}: {erro}")
+    } else if erro_io_eh_disco_cheio(erro) {
+        format!("Disco cheio ao {acao}: {erro}")
+    } else {
+        format!("Falha ao {acao}: {erro}")
+    }
+}
+
+fn exigir_espaco_livre_com<F>(minimo: u64, obter_disponivel: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<u64, String>,
+{
+    let disponivel = obter_disponivel()?;
+    if disponivel < minimo {
+        let disp_mb = disponivel as f64 / (1024.0 * 1024.0);
+        return Err(format!(
+            "Disco cheio: são necessários pelo menos 1,5 GB livres na unidade para baixar o Claude (disponível: {disp_mb:.1} MB)"
+        ));
+    }
+    Ok(())
+}
+
+fn exigir_espaco_livre(caminho: &Path) -> Result<(), String> {
+    exigir_espaco_livre_com(ESPACO_MINIMO_LIVRE_BYTES, || {
+        os_impl::espaco_livre_na_unidade(caminho)
+    })
+}
+
 /// Garante que a versão pedida do Claude está baixada, conferida e pronta para uso.
 pub fn garantir_versao<'a>(
     motor: &'a Motor,
     versao: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
-    let versao_limpa = versao.trim();
-    if let Err(motivo) = pasta_da_versao(motor.pastas(), versao_limpa) {
-        crate::log_warn!("motor/claude: {motivo}");
-        motor
-            .atualizar_claude_e_erro(
-                EstadoDoClaude {
-                    versao: None,
-                    pronto: false,
-                    baixando: false,
-                    progresso: None,
+        let versao_limpa = versao.trim();
+        let coord = motor.claude_coordenador();
+        if let Err(motivo) = pasta_da_versao(motor.pastas(), versao_limpa) {
+            crate::log_warn!("motor/claude: {motivo}");
+            coord.registrar_erro_invalido(motivo.clone());
+            motor
+                .atualizar_claude_e_erro(
+                    EstadoDoClaude {
+                        versao: None,
+                        pronto: false,
+                        baixando: false,
+                        progresso: None,
+                    },
+                    Some(Some(motivo)),
+                )
+                .await;
+            return;
+        }
+
+        let versao_str = versao_limpa.to_string();
+        let motor_pronto = motor.clone();
+        let v_pronto = versao_str.clone();
+        let motor_acao = motor.clone();
+        let v_acao = versao_str.clone();
+        let motor_ini = motor.clone();
+        let v_ini = versao_str.clone();
+        let motor_ok = motor.clone();
+        let v_ok = versao_str.clone();
+        let motor_err = motor.clone();
+        let v_err = versao_str.clone();
+
+        let decisao = coord
+            .garantir_com(
+                versao_limpa,
+                move || pronto(motor_pronto.pastas(), &v_pronto),
+                move || {
+                    let m = motor_acao.clone();
+                    let v = v_acao.clone();
+                    async move { baixar_e_verificar(&m, &v).await }
                 },
-                Some(Some(motivo)),
+                move || {
+                    let m = motor_ini.clone();
+                    let v = v_ini.clone();
+                    async move {
+                        m.atualizar_claude_e_erro(
+                            EstadoDoClaude {
+                                versao: Some(v),
+                                pronto: false,
+                                baixando: true,
+                                progresso: Some(0.0),
+                            },
+                            Some(None),
+                        )
+                        .await;
+                    }
+                },
+                move || {
+                    let m = motor_ok.clone();
+                    let v = v_ok.clone();
+                    async move {
+                        m.atualizar_claude_e_erro(
+                            EstadoDoClaude {
+                                versao: Some(v.clone()),
+                                pronto: true,
+                                baixando: false,
+                                progresso: None,
+                            },
+                            Some(None),
+                        )
+                        .await;
+                        limpar_versoes_antigas(m.pastas(), &v);
+                        crate::log_info!("motor/claude: versão {v} pronta");
+                    }
+                },
+                move |motivo| {
+                    let m = motor_err.clone();
+                    let v = v_err.clone();
+                    async move {
+                        if let Ok(dir) = pasta_da_versao(m.pastas(), &v) {
+                            let _ = tokio::fs::remove_file(dir.join(NOME_PARCIAL)).await;
+                        }
+                        crate::log_warn!("motor/claude: falha na versão {v}: {motivo}");
+                        m.atualizar_claude_e_erro(
+                            EstadoDoClaude {
+                                versao: Some(v),
+                                pronto: false,
+                                baixando: false,
+                                progresso: None,
+                            },
+                            Some(Some(motivo)),
+                        )
+                        .await;
+                    }
+                },
             )
             .await;
-        return;
-    }
 
-    let coord = motor.claude_coordenador();
-    let decisao = coord
-        .executar_exclusivo(
-            versao_limpa,
-            || pronto(motor.pastas(), versao_limpa),
-            || async {
+        match decisao {
+            DecisaoExclusiva::JaPronto => {
                 motor
                     .atualizar_claude_e_erro(
                         EstadoDoClaude {
                             versao: Some(versao_limpa.to_string()),
-                            pronto: false,
-                            baixando: true,
-                            progresso: Some(0.0),
+                            pronto: true,
+                            baixando: false,
+                            progresso: None,
                         },
-                        Some(None),
+                        None,
                     )
                     .await;
-
-                match baixar_e_verificar(motor, versao_limpa).await {
-                    Ok(()) => {
-                        coord.limpar_falha(versao_limpa);
-                        motor
-                            .atualizar_claude_e_erro(
-                                EstadoDoClaude {
-                                    versao: Some(versao_limpa.to_string()),
-                                    pronto: true,
-                                    baixando: false,
-                                    progresso: None,
-                                },
-                                Some(None),
-                            )
-                            .await;
-                        limpar_versoes_antigas(motor.pastas(), versao_limpa);
-                        crate::log_info!("motor/claude: versão {versao_limpa} pronta");
-                    }
-                    Err(motivo) => {
-                        if let Ok(dir) = pasta_da_versao(motor.pastas(), versao_limpa) {
-                            let _ = tokio::fs::remove_file(dir.join(NOME_PARCIAL)).await;
-                        }
-                        crate::log_warn!(
-                            "motor/claude: falha na versão {versao_limpa}: {motivo}"
-                        );
-                        motor
-                            .atualizar_claude_e_erro(
-                                EstadoDoClaude {
-                                    versao: Some(versao_limpa.to_string()),
-                                    pronto: false,
-                                    baixando: false,
-                                    progresso: None,
-                                },
-                                Some(Some(motivo)),
-                            )
-                            .await;
-
-                        if coord.registrar_falha_e_agendar(versao_limpa) {
-                            let motor_clone = motor.clone();
-                            let versao_clone = versao_limpa.to_string();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(INTERVALO_NOVA_TENTATIVA).await;
-                                let c = motor_clone.claude_coordenador();
-                                c.limpar_agendamento_se(&versao_clone);
-                                c.limpar_falha(&versao_clone);
-                                if c.eh_versao_alvo(&versao_clone)
-                                    && !pronto(motor_clone.pastas(), &versao_clone)
-                                {
-                                    garantir_versao(&motor_clone, &versao_clone).await;
-                                }
-                            });
-                        }
-                    }
+            }
+            DecisaoExclusiva::Cancelado => {
+                if let Ok(dir) = pasta_da_versao(motor.pastas(), versao_limpa) {
+                    let _ = tokio::fs::remove_file(dir.join(NOME_PARCIAL)).await;
                 }
-            },
-        )
-        .await;
-
-    if matches!(decisao, DecisaoExclusiva::JaPronto) {
-        motor
-            .atualizar_claude_e_erro(
-                EstadoDoClaude {
-                    versao: Some(versao_limpa.to_string()),
-                    pronto: true,
-                    baixando: false,
-                    progresso: None,
-                },
-                None,
-            )
-            .await;
-    }
+            }
+            DecisaoExclusiva::EmEspera | DecisaoExclusiva::Executado => {}
+        }
     })
 }
 
@@ -823,7 +1508,9 @@ async fn baixar_e_verificar(motor: &Motor, versao: &str) -> Result<(), String> {
     let dir = pasta_da_versao(motor.pastas(), versao)?;
     tokio::fs::create_dir_all(&dir)
         .await
-        .map_err(|e| format!("falha ao criar pasta da versão {versao}: {e}"))?;
+        .map_err(|e| classificar_erro_io(&format!("criar pasta da versão {versao}"), &e, false))?;
+
+    exigir_espaco_livre(&dir)?;
 
     let parcial = dir.join(NOME_PARCIAL);
     let _ = tokio::fs::remove_file(&parcial).await;
@@ -840,7 +1527,7 @@ async fn baixar_e_verificar(motor: &Motor, versao: &str) -> Result<(), String> {
             .timeout(TIMEOUT_MANIFESTO)
             .send()
             .await
-            .map_err(|e| format!("falha ao baixar manifesto do Claude: {e}"))?;
+            .map_err(|e| classificar_erro_reqwest(&e))?;
         if !resp_manifesto.status().is_success() {
             return Err(format!(
                 "manifesto do Claude {versao} indisponível (HTTP {})",
@@ -850,7 +1537,7 @@ async fn baixar_e_verificar(motor: &Motor, versao: &str) -> Result<(), String> {
         let texto_manifesto = resp_manifesto
             .text()
             .await
-            .map_err(|e| format!("falha ao ler manifesto do Claude: {e}"))?;
+            .map_err(|e| classificar_erro_reqwest(&e))?;
         let plataforma = ler_manifesto_win32(&texto_manifesto)?;
 
         let url_binario = format!("{BASE}/{versao}/{PLATAFORMA_WINDOWS}/{}", plataforma.binary);
@@ -870,7 +1557,7 @@ async fn baixar_e_verificar(motor: &Motor, versao: &str) -> Result<(), String> {
         let exe = dir.join(NOME_BINARIO);
         tokio::fs::rename(&parcial, &exe)
             .await
-            .map_err(|e| format!("falha ao mover claude.exe final: {e}"))?;
+            .map_err(|e| classificar_erro_io("renomear claude.exe final", &e, true))?;
 
         let verificado = Verificado {
             sha256: sha256_calculado,
@@ -880,7 +1567,10 @@ async fn baixar_e_verificar(motor: &Motor, versao: &str) -> Result<(), String> {
             .map_err(|e| format!("falha ao serializar verificado.json: {e}"))?;
         tokio::fs::write(dir.join(ARQUIVO_VERIFICADO), json_verificado)
             .await
-            .map_err(|e| format!("falha ao gravar verificado.json: {e}"))?;
+            .map_err(|e| classificar_erro_io("gravar verificado.json", &e, true))?;
+
+        let mut cache = cache_exe().lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&exe);
 
         Ok(())
     }
@@ -904,7 +1594,7 @@ async fn baixar_streaming_com_hash(
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("falha ao iniciar download do Claude: {e}"))?;
+        .map_err(|e| classificar_erro_reqwest(&e))?;
     if !resp.status().is_success() {
         return Err(format!(
             "download do Claude falhou (HTTP {})",
@@ -923,22 +1613,22 @@ async fn baixar_streaming_com_hash(
     {
         let arquivo = tokio::fs::File::create(destino)
             .await
-            .map_err(|e| format!("falha ao criar arquivo parcial do Claude: {e}"))?;
+            .map_err(|e| classificar_erro_io("criar arquivo parcial do Claude", &e, true))?;
         let mut escritor = BufWriter::with_capacity(256 * 1024, arquivo);
 
         loop {
             let proximo = tokio::time::timeout(TIMEOUT_PEDACO, stream.next())
                 .await
-                .map_err(|_| "tempo esgotado durante o download do Claude".to_string())?;
+                .map_err(|_| "Sem internet para baixar o Claude: tempo esgotado".to_string())?;
             let Some(item) = proximo else {
                 break;
             };
-            let pedaco = item.map_err(|e| format!("falha ao ler stream do Claude: {e}"))?;
+            let pedaco = item.map_err(|e| classificar_erro_reqwest(&e))?;
             hasher.update(&pedaco);
             escritor
                 .write_all(&pedaco)
                 .await
-                .map_err(|e| format!("falha ao gravar arquivo parcial do Claude: {e}"))?;
+                .map_err(|e| classificar_erro_io("gravar arquivo parcial do Claude", &e, true))?;
             baixados += pedaco.len() as u64;
 
             let progresso = (baixados as f64 / total_para_progresso as f64).clamp(0.0, 1.0);
@@ -964,11 +1654,11 @@ async fn baixar_streaming_com_hash(
         escritor
             .flush()
             .await
-            .map_err(|e| format!("falha ao descarregar arquivo parcial do Claude: {e}"))?;
+            .map_err(|e| classificar_erro_io("descarregar arquivo parcial do Claude", &e, true))?;
         escritor
             .shutdown()
             .await
-            .map_err(|e| format!("falha ao fechar arquivo parcial do Claude: {e}"))?;
+            .map_err(|e| classificar_erro_io("fechar arquivo parcial do Claude", &e, true))?;
     }
 
     if baixados != tamanho_esperado {
@@ -1261,7 +1951,10 @@ mod tests {
     #[tokio::test]
     async fn duas_chamadas_concorrentes_mesma_versao_nao_baixam_duas_vezes() {
         let pastas = Arc::new(pastas_de_teste("concorrente"));
-        let coord = Arc::new(CoordenadorDeDownload::default());
+        let coord = Arc::new(CoordenadorDeDownload::novo_para_teste(
+            vec![Duration::from_secs(60)],
+            false,
+        ));
         let downloads = Arc::new(AtomicUsize::new(0));
 
         let c1 = coord.clone();
@@ -1273,29 +1966,47 @@ mod tests {
         let d2 = downloads.clone();
 
         let t1 = tokio::spawn(async move {
-            c1.executar_exclusivo(
+            let p_pronto = p1.clone();
+            let p_acao = p1.clone();
+            c1.garantir_com(
                 "2.1.332",
-                || pronto(&p1, "2.1.332"),
-                || async {
-                    d1.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    let dir = p1.claude.join("2.1.332");
-                    std::fs::create_dir_all(&dir).unwrap();
-                    std::fs::write(dir.join("claude.exe"), b"ok").unwrap();
-                    std::fs::write(dir.join("verificado.json"), r#"{"sha256":"abc","size":2}"#)
-                        .unwrap();
+                move || pronto(&p_pronto, "2.1.332"),
+                move || {
+                    let p = p_acao.clone();
+                    let d = d1.clone();
+                    async move {
+                        d.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let dir = p.claude.join("2.1.332");
+                        std::fs::create_dir_all(&dir).unwrap();
+                        std::fs::write(dir.join("claude.exe"), b"ok").unwrap();
+                        std::fs::write(dir.join("verificado.json"), r#"{"sha256":"abc","size":2}"#)
+                            .unwrap();
+                        Ok(())
+                    }
                 },
+                || async {},
+                || async {},
+                |_| async {},
             )
             .await
         });
 
         let t2 = tokio::spawn(async move {
-            c2.executar_exclusivo(
+            let p_pronto = p2.clone();
+            c2.garantir_com(
                 "2.1.332",
-                || pronto(&p2, "2.1.332"),
-                || async {
-                    d2.fetch_add(1, Ordering::SeqCst);
+                move || pronto(&p_pronto, "2.1.332"),
+                move || {
+                    let d = d2.clone();
+                    async move {
+                        d.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
                 },
+                || async {},
+                || async {},
+                |_| async {},
             )
             .await
         });
@@ -1491,5 +2202,253 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&pastas.base);
+    }
+
+    #[tokio::test]
+    async fn sequencia_de_espera_backoff_jitter_e_ficou_pronto() {
+        let padrao = intervalos_padrao();
+        assert_eq!(
+            padrao,
+            vec![
+                Duration::from_secs(60),
+                Duration::from_secs(5 * 60),
+                Duration::from_secs(15 * 60),
+                Duration::from_secs(30 * 60),
+            ]
+        );
+        assert_eq!(intervalo_base_para_falha(&padrao, 1), Duration::from_secs(60));
+        assert_eq!(intervalo_base_para_falha(&padrao, 2), Duration::from_secs(300));
+        assert_eq!(intervalo_base_para_falha(&padrao, 3), Duration::from_secs(900));
+        assert_eq!(intervalo_base_para_falha(&padrao, 4), Duration::from_secs(1800));
+        assert_eq!(intervalo_base_para_falha(&padrao, 5), Duration::from_secs(1800));
+
+        let base = Duration::from_secs(300);
+        let mut amostras = Vec::new();
+        for semente in 1..=10 {
+            let ajustado = aplicar_jitter(base, semente);
+            assert!(ajustado >= Duration::from_secs(270));
+            assert!(ajustado <= Duration::from_secs(330));
+            amostras.push(ajustado);
+        }
+        assert!(amostras.iter().any(|v| *v != amostras[0]));
+
+        let coord = CoordenadorDeDownload::novo_para_teste(
+            vec![
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(60),
+                Duration::from_millis(80),
+            ],
+            false,
+        );
+        let mut pronto_rx = coord.ficou_pronto();
+        assert!(!*pronto_rx.borrow());
+
+        let instantes = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let pronto_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inst_c = instantes.clone();
+        let flag_c = pronto_flag.clone();
+        let flag_p = pronto_flag.clone();
+
+        let decisao = coord
+            .garantir_com(
+                "2.1.332",
+                move || flag_p.load(Ordering::SeqCst),
+                move || {
+                    let inst = inst_c.clone();
+                    let f = flag_c.clone();
+                    async move {
+                        let n = {
+                            let mut g = inst.lock().unwrap();
+                            g.push(Instant::now());
+                            g.len()
+                        };
+                        if n < 4 {
+                            Err("Sem internet para baixar o Claude: simulado".into())
+                        } else {
+                            f.store(true, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    }
+                },
+                || async {},
+                || async {},
+                |_| async {},
+            )
+            .await;
+        assert!(matches!(decisao, DecisaoExclusiva::Executado));
+        assert_eq!(
+            coord.ultimo_erro().as_deref(),
+            Some("Sem internet para baixar o Claude: simulado")
+        );
+
+        // Chamada repetida durante espera não inicia outro laço de retentativa.
+        let decisao_espera = coord
+            .garantir_com(
+                "2.1.332",
+                || false,
+                || async { Ok(()) },
+                || async {},
+                || async {},
+                |_| async {},
+            )
+            .await;
+        assert!(matches!(decisao_espera, DecisaoExclusiva::EmEspera));
+
+        tokio::time::timeout(Duration::from_secs(2), pronto_rx.changed())
+            .await
+            .expect("ficou_pronto() deve disparar após retentativa bem-sucedida")
+            .unwrap();
+        assert!(*pronto_rx.borrow());
+        assert_eq!(coord.ultimo_erro(), None);
+
+        let marcas = instantes.lock().unwrap().clone();
+        assert_eq!(marcas.len(), 4);
+        let d1 = marcas[1].duration_since(marcas[0]);
+        let d2 = marcas[2].duration_since(marcas[1]);
+        let d3 = marcas[3].duration_since(marcas[2]);
+        assert!(d1 >= Duration::from_millis(12), "d1={d1:?}");
+        assert!(d2 >= Duration::from_millis(28), "d2={d2:?}");
+        assert!(d3 >= Duration::from_millis(45), "d3={d3:?}");
+    }
+
+    #[tokio::test]
+    async fn cancelamento_e_troca_de_versao_alvo_interrompem_retentativa() {
+        let coord = CoordenadorDeDownload::novo_para_teste(vec![Duration::from_millis(40)], false);
+        let chamadas = Arc::new(AtomicUsize::new(0));
+        let c1 = chamadas.clone();
+
+        let _ = coord
+            .garantir_com(
+                "2.1.331",
+                || false,
+                move || {
+                    let c = c1.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Err("Sem internet para baixar o Claude: offline".into())
+                    }
+                },
+                || async {},
+                || async {},
+                |_| async {},
+            )
+            .await;
+        assert_eq!(chamadas.load(Ordering::SeqCst), 1);
+
+        coord.cancelar();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            chamadas.load(Ordering::SeqCst),
+            1,
+            "após cancelar(), nenhuma nova tentativa pode executar"
+        );
+
+        // Mudar a versão alvo cancela a retentativa da versão anterior e dispara ficou_pronto() só para a nova.
+        let coord2 = CoordenadorDeDownload::novo_para_teste(vec![Duration::from_millis(40)], false);
+        let mut pronto_rx = coord2.ficou_pronto();
+        let chamadas_v1 = Arc::new(AtomicUsize::new(0));
+        let cv1 = chamadas_v1.clone();
+        let _ = coord2
+            .garantir_com(
+                "2.1.331",
+                || false,
+                move || {
+                    let c = cv1.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Err("erro v1".into())
+                    }
+                },
+                || async {},
+                || async {},
+                |_| async {},
+            )
+            .await;
+        assert_eq!(chamadas_v1.load(Ordering::SeqCst), 1);
+
+        let decisao_v2 = coord2
+            .garantir_com(
+                "2.1.332",
+                || true,
+                || async { Ok(()) },
+                || async {},
+                || async {},
+                |_| async {},
+            )
+            .await;
+        assert!(matches!(decisao_v2, DecisaoExclusiva::JaPronto));
+        assert!(*pronto_rx.borrow_and_update());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            chamadas_v1.load(Ordering::SeqCst),
+            1,
+            "retentativa da versão antiga não deve rodar após trocar alvo"
+        );
+
+        // API global de claude::{ficou_pronto, ultimo_erro, cancelar} via Motor::de_teste.
+        let _trava = TRAVA_GLOBAL_TESTE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cancelar();
+        let pastas = pastas_de_teste("global_pronto");
+        gravar_claude_conferivel(&pastas, "2.1.332", b"claude-ok");
+        let motor = Motor::de_teste(pastas.clone(), Err("teste".into()));
+        let mut global_rx = ficou_pronto();
+        garantir_versao(&motor, "2.1.332").await;
+        assert!(*global_rx.borrow_and_update());
+        assert_eq!(ultimo_erro(), None);
+
+        garantir_versao(&motor, "../invalida").await;
+        assert!(ultimo_erro().is_some());
+
+        let _ = std::fs::remove_dir_all(&pastas.base);
+    }
+
+    #[tokio::test]
+    async fn classificacao_de_erros_e_espaco_livre_no_claude() {
+        let err_virus = std::io::Error::from_raw_os_error(WIN32_ERROR_VIRUS_INFECTED);
+        let msg_virus = classificar_erro_io("renomear claude.exe final", &err_virus, true);
+        assert!(msg_virus.starts_with("O antivírus bloqueou"), "{msg_virus}");
+
+        let err_acesso = std::io::Error::from_raw_os_error(WIN32_ERROR_ACCESS_DENIED);
+        let msg_acesso = classificar_erro_io("renomear claude.exe final", &err_acesso, true);
+        assert!(msg_acesso.starts_with("O antivírus bloqueou"), "{msg_acesso}");
+
+        let err_disco = std::io::Error::from_raw_os_error(WIN32_ERROR_DISK_FULL);
+        let msg_disco = classificar_erro_io("gravar arquivo parcial", &err_disco, true);
+        assert!(msg_disco.starts_with("Disco cheio"), "{msg_disco}");
+
+        let msg_minimo = exigir_espaco_livre_com(ESPACO_MINIMO_LIVRE_BYTES, || Ok(256 * 1024 * 1024))
+            .expect_err("abaixo de 1,5 GB precisa falhar");
+        assert!(msg_minimo.starts_with("Disco cheio"), "{msg_minimo}");
+        assert!(
+            exigir_espaco_livre_com(ESPACO_MINIMO_LIVRE_BYTES, || Ok(ESPACO_MINIMO_LIVRE_BYTES))
+                .is_ok()
+        );
+
+        let pastas = pastas_de_teste("espaco_claude");
+        let livre = os_impl::espaco_livre_na_unidade(&pastas.claude)
+            .expect("consulta de espaço livre real deve funcionar");
+        assert!(livre > 0);
+        let _ = std::fs::remove_dir_all(&pastas.base);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let porta = listener.local_addr().unwrap().port();
+        drop(listener);
+        let cliente = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let req_err = cliente
+            .get(format!("http://127.0.0.1:{porta}/manifest.json"))
+            .send()
+            .await
+            .unwrap_err();
+        let msg_net = classificar_erro_reqwest(&req_err);
+        assert!(
+            msg_net.starts_with("Sem internet para baixar"),
+            "mensagem inesperada: {msg_net}"
+        );
     }
 }
