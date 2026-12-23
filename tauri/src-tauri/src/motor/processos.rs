@@ -47,6 +47,7 @@ struct PedidoArquivoCwd {
     modo: ModoArquivoDoCwd,
     bytes: u64,
     sha256: String,
+    sha256_anterior: Option<String>,
     parte: u32,
     partes: u32,
     base64: String,
@@ -228,6 +229,7 @@ impl GerenciadorDeProcessos {
                 modo,
                 bytes,
                 sha256,
+                sha256_anterior,
                 parte,
                 partes,
                 base64,
@@ -240,6 +242,7 @@ impl GerenciadorDeProcessos {
                         modo,
                         bytes,
                         sha256,
+                        sha256_anterior,
                         parte,
                         partes,
                         base64,
@@ -1210,6 +1213,35 @@ fn sha256_valido(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn hashes_opcionais_iguais(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn calcular_sha256_de_destino(destino: &pastas::CaminhoCwdSeguro) -> Result<String, String> {
+    let mut arquivo = destino.abrir_leitura()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match arquivo.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!(
+                    "falha ao ler '{}': {e}",
+                    destino.caminho().display()
+                ));
+            }
+        }
+    }
+    drop(arquivo);
+    Ok(formatar_sha256(hasher.finalize().as_slice()))
+}
+
 fn formatar_sha256(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut hex = String::with_capacity(bytes.len() * 2);
@@ -1305,16 +1337,65 @@ async fn executar_upload_cwd(
         .await;
         return;
     }
-    if inicial.modo == ModoArquivoDoCwd::Anexo && !inicial.caminho.starts_with("anexos/") {
-        finalizar_erro_upload(
-            processo_id,
-            pedido_id,
-            "modo anexo permitido apenas sob anexos/".into(),
-            &transferencias,
-            &saida,
-        )
-        .await;
-        return;
+    match inicial.modo {
+        ModoArquivoDoCwd::Anexo => {
+            if inicial.sha256_anterior.is_some() {
+                finalizar_erro_upload(
+                    processo_id,
+                    pedido_id,
+                    "sha256Anterior permitido apenas no modo atualizar".into(),
+                    &transferencias,
+                    &saida,
+                )
+                .await;
+                return;
+            }
+            if !inicial.caminho.starts_with("anexos/") {
+                finalizar_erro_upload(
+                    processo_id,
+                    pedido_id,
+                    "modo anexo permitido apenas sob anexos/".into(),
+                    &transferencias,
+                    &saida,
+                )
+                .await;
+                return;
+            }
+        }
+        ModoArquivoDoCwd::SeAusente => {
+            if inicial.sha256_anterior.is_some() {
+                finalizar_erro_upload(
+                    processo_id,
+                    pedido_id,
+                    "sha256Anterior permitido apenas no modo atualizar".into(),
+                    &transferencias,
+                    &saida,
+                )
+                .await;
+                return;
+            }
+        }
+        ModoArquivoDoCwd::Atualizar => {
+            let valido_anterior = inicial
+                .sha256_anterior
+                .as_deref()
+                .is_some_and(sha256_valido);
+            if !valido_anterior {
+                finalizar_erro_upload(
+                    processo_id,
+                    pedido_id,
+                    "modo atualizar exige sha256Anterior com 64 hexadecimais".into(),
+                    &transferencias,
+                    &saida,
+                )
+                .await;
+                return;
+            }
+            if let Err(e) = validar_caminho_inventariavel(&inicial.caminho) {
+                finalizar_erro_upload(processo_id, pedido_id, e, &transferencias, &saida).await;
+                return;
+            }
+        }
     }
 
     let bytes_iniciais = match decodificar_pedaco_cwd(&inicial.base64) {
@@ -1417,6 +1498,10 @@ async fn executar_upload_cwd(
                         || parte.modo != inicial.modo
                         || parte.bytes != inicial.bytes
                         || !parte.sha256.eq_ignore_ascii_case(&inicial.sha256)
+                        || !hashes_opcionais_iguais(
+                            parte.sha256_anterior.as_deref(),
+                            inicial.sha256_anterior.as_deref(),
+                        )
                     {
                         drop(gravacao);
                         finalizar_erro_upload(
@@ -1549,6 +1634,75 @@ async fn executar_upload_cwd(
                 return;
             }
             true
+        }
+        ModoArquivoDoCwd::Atualizar => {
+            let Some(sha256_anterior) = inicial.sha256_anterior.as_deref() else {
+                drop(gravacao);
+                finalizar_erro_upload(
+                    processo_id,
+                    pedido_id,
+                    "modo atualizar exige sha256Anterior".into(),
+                    &transferencias,
+                    &saida,
+                )
+                .await;
+                return;
+            };
+            match std::fs::symlink_metadata(destino.caminho()) {
+                Ok(_) => {
+                    let hash_atual = match calcular_sha256_de_destino(&destino) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            drop(gravacao);
+                            finalizar_erro_upload(
+                                processo_id,
+                                pedido_id,
+                                e,
+                                &transferencias,
+                                &saida,
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    if hash_atual.eq_ignore_ascii_case(sha256_anterior) {
+                        if let Err(err_c) = gravacao.concluir() {
+                            finalizar_erro_upload(
+                                processo_id,
+                                pedido_id,
+                                err_c,
+                                &transferencias,
+                                &saida,
+                            )
+                            .await;
+                            return;
+                        }
+                        true
+                    } else {
+                        drop(gravacao);
+                        false
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    drop(gravacao);
+                    false
+                }
+                Err(e) => {
+                    drop(gravacao);
+                    finalizar_erro_upload(
+                        processo_id,
+                        pedido_id,
+                        format!(
+                            "falha ao inspecionar destino '{}': {e}",
+                            destino.caminho().display()
+                        ),
+                        &transferencias,
+                        &saida,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
     };
 
@@ -2248,6 +2402,7 @@ mod tests {
             modo: ModoArquivoDoCwd::Anexo,
             bytes: 0,
             sha256: sha256_hex_de_bytes(b""),
+            sha256_anterior: None,
             parte: 0,
             partes: 1,
             base64: String::new(),
@@ -2290,6 +2445,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: 0,
             sha256: sha256_hex_de_bytes(b""),
+            sha256_anterior: None,
             parte: 0,
             partes: 1,
             base64: String::new(),
@@ -2323,6 +2479,7 @@ mod tests {
                 modo: ModoArquivoDoCwd::Anexo,
                 bytes: completo.len() as u64,
                 sha256: hash_completo.clone(),
+                sha256_anterior: None,
                 parte: idx as u32,
                 partes: 3,
                 base64: STANDARD.encode(&fatia),
@@ -2351,6 +2508,7 @@ mod tests {
             modo: ModoArquivoDoCwd::Anexo,
             bytes: novo_anexo.len() as u64,
             sha256: sha256_hex_de_bytes(novo_anexo),
+            sha256_anterior: None,
             parte: 0,
             partes: 1,
             base64: STANDARD.encode(novo_anexo),
@@ -2379,6 +2537,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: substituto.len() as u64,
             sha256: sha256_hex_de_bytes(substituto),
+            sha256_anterior: None,
             parte: 0,
             partes: 1,
             base64: STANDARD.encode(substituto),
@@ -2413,6 +2572,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: 3,
             sha256: sha256_hex_de_bytes(b"xyz"),
+            sha256_anterior: None,
             parte: 0,
             partes: 1,
             base64: STANDARD.encode(b"abc"),
@@ -2433,6 +2593,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: 6,
             sha256: sha256_hex_de_bytes(b"abcdef"),
+            sha256_anterior: None,
             parte: 1,
             partes: 2,
             base64: STANDARD.encode(b"def"),
@@ -2451,6 +2612,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: 6,
             sha256: sha256_hex_de_bytes(b"abcdef"),
+            sha256_anterior: None,
             parte: 0,
             partes: 3,
             base64: STANDARD.encode(b"ab"),
@@ -2463,6 +2625,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: 6,
             sha256: sha256_hex_de_bytes(b"abcdef"),
+            sha256_anterior: None,
             parte: 2,
             partes: 3,
             base64: STANDARD.encode(b"ef"),
@@ -2482,6 +2645,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: 4,
             sha256: sha256_hex_de_bytes(b"abcd"),
+            sha256_anterior: None,
             parte: 0,
             partes: 2,
             base64: STANDARD.encode(b"ab"),
@@ -2494,6 +2658,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: 4,
             sha256: sha256_hex_de_bytes(b"abcd"),
+            sha256_anterior: None,
             parte: 1,
             partes: 2,
             base64: STANDARD.encode(b"cd"),
@@ -2525,6 +2690,7 @@ mod tests {
                 modo,
                 bytes: 2,
                 sha256: sha256_hex_de_bytes(b"ok"),
+                sha256_anterior: None,
                 parte: 0,
                 partes: 1,
                 base64: STANDARD.encode(b"ok"),
@@ -2548,6 +2714,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: grande.len() as u64,
             sha256: sha256_hex_de_bytes(&grande),
+            sha256_anterior: None,
             parte: 0,
             partes: 1,
             base64: STANDARD.encode(&grande),
@@ -2577,6 +2744,7 @@ mod tests {
             modo: ModoArquivoDoCwd::SeAusente,
             bytes: 6,
             sha256: sha256_hex_de_bytes(b"abcdef"),
+            sha256_anterior: None,
             parte: 0,
             partes: 2,
             base64: STANDARD.encode(b"abc"),
@@ -2604,6 +2772,7 @@ mod tests {
                 modo: ModoArquivoDoCwd::SeAusente,
                 bytes: 6,
                 sha256: sha256_hex_de_bytes(b"abcdef"),
+                sha256_anterior: None,
                 parte: 0,
                 partes: 2,
                 base64: STANDARD.encode(b"abc"),
@@ -2624,6 +2793,7 @@ mod tests {
                 modo: ModoArquivoDoCwd::SeAusente,
                 bytes: 6,
                 sha256: sha256_hex_de_bytes(b"abcdef"),
+                sha256_anterior: None,
                 parte: 0,
                 partes: 2,
                 base64: STANDARD.encode(b"abc"),
@@ -2827,6 +2997,225 @@ mod tests {
             rx.recv().await.unwrap(),
             MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_muitos"
         ));
+
+        ger.matar_todos().await;
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn arquivo_do_cwd_atualizar_e_validacoes() {
+        let (raiz, pastas, ger, mut rx) = criar_gerenciador_teste("atualizar");
+        ger.inserir_ativo_para_teste("p1", "ag/cli").await;
+        let cwd_raiz = pastas.trabalho.join("ag").join("cli");
+        let src_dir = cwd_raiz.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // 1) Atualiza quando o hash anterior confere (leitura em blocos > 64 KiB e sem diferenciar caixa)
+        let antigo = b"versao antiga do arquivo\n".repeat(3500);
+        let novo = b"versao nova da nuvem";
+        std::fs::write(src_dir.join("doc.txt"), &antigo).unwrap();
+        let hash_antigo_upper = sha256_hex_de_bytes(&antigo).to_ascii_uppercase();
+
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_upd_ok".into(),
+            caminho: "src/doc.txt".into(),
+            modo: ModoArquivoDoCwd::Atualizar,
+            bytes: novo.len() as u64,
+            sha256: sha256_hex_de_bytes(novo),
+            sha256_anterior: Some(hash_antigo_upper),
+            parte: 0,
+            partes: 1,
+            base64: STANDARD.encode(novo),
+        })
+        .await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "p1".into(),
+                pedido_id: "ped_upd_ok".into(),
+                gravado: true,
+            }
+        );
+        assert_eq!(std::fs::read(src_dir.join("doc.txt")).unwrap(), novo);
+        assert!(listar_temporarios_em(&src_dir).is_empty());
+
+        // 2) Não toca no arquivo quando o conteúdo local mudou
+        let tentativa = b"nao pode sobrescrever";
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_upd_mudou".into(),
+            caminho: "src/doc.txt".into(),
+            modo: ModoArquivoDoCwd::Atualizar,
+            bytes: tentativa.len() as u64,
+            sha256: sha256_hex_de_bytes(tentativa),
+            sha256_anterior: Some(sha256_hex_de_bytes(&antigo)),
+            parte: 0,
+            partes: 1,
+            base64: STANDARD.encode(tentativa),
+        })
+        .await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "p1".into(),
+                pedido_id: "ped_upd_mudou".into(),
+                gravado: false,
+            }
+        );
+        assert_eq!(std::fs::read(src_dir.join("doc.txt")).unwrap(), novo);
+        assert!(listar_temporarios_em(&src_dir).is_empty());
+
+        // 3) Não cria nem toca quando o destino não existe
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_upd_ausente".into(),
+            caminho: "src/ausente.txt".into(),
+            modo: ModoArquivoDoCwd::Atualizar,
+            bytes: tentativa.len() as u64,
+            sha256: sha256_hex_de_bytes(tentativa),
+            sha256_anterior: Some(sha256_hex_de_bytes(&antigo)),
+            parte: 0,
+            partes: 1,
+            base64: STANDARD.encode(tentativa),
+        })
+        .await;
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ArquivoDoCwdAck {
+                processo_id: "p1".into(),
+                pedido_id: "ped_upd_ausente".into(),
+                gravado: false,
+            }
+        );
+        assert!(!src_dir.join("ausente.txt").exists());
+        assert!(listar_temporarios_em(&src_dir).is_empty());
+
+        // 4) Recusa Atualizar sem sha256_anterior ou com hash inválido
+        for (idx, sha_ant) in [
+            None,
+            Some("abc".to_string()),
+            Some("g".repeat(64)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pid = format!("ped_upd_hash_inv_{idx}");
+            ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "p1".into(),
+                pedido_id: pid.clone(),
+                caminho: "src/doc.txt".into(),
+                modo: ModoArquivoDoCwd::Atualizar,
+                bytes: 2,
+                sha256: sha256_hex_de_bytes(b"ok"),
+                sha256_anterior: sha_ant,
+                parte: 0,
+                partes: 1,
+                base64: STANDARD.encode(b"ok"),
+            })
+            .await;
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == pid
+            ));
+        }
+
+        // 5) Recusa sha256_anterior presente em Anexo e SeAusente
+        for (idx, (modo, caminho)) in [
+            (ModoArquivoDoCwd::Anexo, "anexos/a.txt"),
+            (ModoArquivoDoCwd::SeAusente, "outro.txt"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pid = format!("ped_outro_modo_sha_{idx}");
+            ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "p1".into(),
+                pedido_id: pid.clone(),
+                caminho: caminho.into(),
+                modo,
+                bytes: 2,
+                sha256: sha256_hex_de_bytes(b"ok"),
+                sha256_anterior: Some(sha256_hex_de_bytes(b"antigo")),
+                parte: 0,
+                partes: 1,
+                base64: STANDARD.encode(b"ok"),
+            })
+            .await;
+            assert!(matches!(
+                rx.recv().await.unwrap(),
+                MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == pid
+            ));
+        }
+
+        // 6) Recusa caminhos sob anexos/ e caminhos ignorados por ListarCwd
+        for (idx, caminho) in [
+            "anexos/foto.png",
+            "Anexos/foto.png",
+            "anexos",
+            ".env",
+            ".git/HEAD",
+            "src/.oculto",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pid = format!("ped_upd_cam_{idx}");
+            ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "p1".into(),
+                pedido_id: pid.clone(),
+                caminho: caminho.into(),
+                modo: ModoArquivoDoCwd::Atualizar,
+                bytes: 2,
+                sha256: sha256_hex_de_bytes(b"ok"),
+                sha256_anterior: Some(sha256_hex_de_bytes(b"antigo")),
+                parte: 0,
+                partes: 1,
+                base64: STANDARD.encode(b"ok"),
+            })
+            .await;
+            assert!(
+                matches!(
+                    rx.recv().await.unwrap(),
+                    MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == pid
+                ),
+                "esperava ErroCwd para '{caminho}'"
+            );
+        }
+
+        // 7) Recusa mudança de sha256_anterior entre partes e limpa temporário
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_upd_meta".into(),
+            caminho: "src/doc.txt".into(),
+            modo: ModoArquivoDoCwd::Atualizar,
+            bytes: 4,
+            sha256: sha256_hex_de_bytes(b"abcd"),
+            sha256_anterior: Some(sha256_hex_de_bytes(b"ant1")),
+            parte: 0,
+            partes: 2,
+            base64: STANDARD.encode(b"ab"),
+        })
+        .await;
+        ger.tratar(MensagemParaOComputador::ArquivoDoCwd {
+            processo_id: "p1".into(),
+            pedido_id: "ped_upd_meta".into(),
+            caminho: "src/doc.txt".into(),
+            modo: ModoArquivoDoCwd::Atualizar,
+            bytes: 4,
+            sha256: sha256_hex_de_bytes(b"abcd"),
+            sha256_anterior: Some(sha256_hex_de_bytes(b"ant2")),
+            parte: 1,
+            partes: 2,
+            base64: STANDARD.encode(b"cd"),
+        })
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            MensagemDoComputador::ErroCwd { pedido_id, .. } if pedido_id == "ped_upd_meta"
+        ));
+        assert!(listar_temporarios_em(&src_dir).is_empty());
+        assert!(listar_temporarios_em(&cwd_raiz).is_empty());
 
         ger.matar_todos().await;
         let _ = std::fs::remove_dir_all(&raiz);

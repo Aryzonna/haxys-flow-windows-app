@@ -40,6 +40,8 @@ pub enum ModoArquivoDoCwd {
     Anexo,
     #[serde(rename = "se-ausente")]
     SeAusente,
+    #[serde(rename = "atualizar")]
+    Atualizar,
 }
 
 /// Entrada inventariada do `cwd` retornada em `lista-cwd`.
@@ -105,6 +107,12 @@ pub enum MensagemParaOComputador {
         modo: ModoArquivoDoCwd,
         bytes: u64,
         sha256: String,
+        #[serde(
+            rename = "sha256Anterior",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        sha256_anterior: Option<String>,
         parte: u32,
         partes: u32,
         base64: String,
@@ -494,6 +502,7 @@ mod tests {
                 modo: ModoArquivoDoCwd::Anexo,
                 bytes: 3,
                 sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+                sha256_anterior: None,
                 parte: 0,
                 partes: 1,
                 base64: "YWJj".into(),
@@ -508,9 +517,27 @@ mod tests {
                 modo: ModoArquivoDoCwd::SeAusente,
                 bytes: 0,
                 sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                sha256_anterior: None,
                 parte: 0,
                 partes: 1,
                 base64: "".into(),
+            },
+        );
+        roundtrip_para(
+            r#"{"tipo":"arquivo-do-cwd","processoId":"proc_1","pedidoId":"ped_atualizar","caminho":"src/a.txt","modo":"atualizar","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","sha256Anterior":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","parte":0,"partes":1,"base64":"YWJj"}"#,
+            &MensagemParaOComputador::ArquivoDoCwd {
+                processo_id: "proc_1".into(),
+                pedido_id: "ped_atualizar".into(),
+                caminho: "src/a.txt".into(),
+                modo: ModoArquivoDoCwd::Atualizar,
+                bytes: 3,
+                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+                sha256_anterior: Some(
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                ),
+                parte: 0,
+                partes: 1,
+                base64: "YWJj".into(),
             },
         );
         roundtrip_para(
