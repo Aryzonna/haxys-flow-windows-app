@@ -135,12 +135,12 @@ mod imp {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
-    use windows::core::{w, Error as WinError, HRESULT, PCWSTR, PWSTR};
+    use windows::core::{w, Error as WinError, BOOL, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, DuplicateHandle, LocalFree, BOOL, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS,
+        CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS,
         ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-        ERROR_SUCCESS, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HLOCAL, STILL_ACTIVE,
-        WAIT_OBJECT_0,
+        ERROR_SUCCESS, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HLOCAL, SetHandleInformation,
+        STILL_ACTIVE, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSidToSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,

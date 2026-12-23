@@ -500,9 +500,9 @@ mod os_impl {
     use std::os::windows::io::AsRawHandle;
     use std::path::{Component, Path, PathBuf};
 
-    use windows::core::{HRESULT, PCWSTR, PWSTR};
+    use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, BOOL, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
+        CloseHandle, LocalFree, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
         ERROR_SUCCESS, HANDLE, HLOCAL,
     };
     use windows::Win32::Security::Authorization::{
@@ -2535,8 +2535,8 @@ mod tests {
             "DACL deve estar protegida (sem herança)"
         );
 
-        let mut present = windows::Win32::Foundation::BOOL::default();
-        let mut defaulted = windows::Win32::Foundation::BOOL::default();
+        let mut present = windows::core::BOOL::default();
+        let mut defaulted = windows::core::BOOL::default();
         let mut dacl_sd: *mut ACL = std::ptr::null_mut();
         unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl_sd, &mut defaulted) }
             .unwrap();

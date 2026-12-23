@@ -409,7 +409,7 @@ pub fn abrir_conferido(pastas: &Pastas, versao: &str) -> Result<ExeConferido, St
 
 #[cfg(windows)]
 mod os_impl {
-    use std::fs::File;
+    use std::fs::{File, OpenOptions};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
