@@ -3,10 +3,12 @@
 //! Mantém sob `<motor>/claude/<versao>/` o `claude.exe` na mesma versão do runner na nuvem e
 //! registra `verificado.json` para não recalcular o SHA-256 a cada arranque.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::future::Future;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
@@ -184,6 +186,469 @@ fn pasta_da_versao(pastas: &Pastas, versao: &str) -> Result<PathBuf, String> {
 /// Caminho de `claude/<versao>/claude.exe` dentro da árvore isolada do motor.
 pub fn caminho_do_claude(pastas: &Pastas, versao: &str) -> PathBuf {
     pastas.claude.join(versao).join(NOME_BINARIO)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IdentidadeArquivo {
+    tamanho: u64,
+    mtime: u64,
+    volume_serial: u32,
+    indice_arquivo: u64,
+}
+
+#[derive(Debug, Clone)]
+struct EntradaCacheExe {
+    identidade: IdentidadeArquivo,
+    sha256: String,
+}
+
+/// Executável `claude.exe` aberto com trava somente-leitura e integridade SHA-256 conferida.
+///
+/// Mantém o handle aberto (`_guarda`) para impedir substituição, escrita ou exclusão do
+/// executável até depois do `CreateProcess`.
+#[derive(Debug)]
+pub struct ExeConferido {
+    pub caminho: PathBuf,
+    _guarda: File,
+}
+
+impl ExeConferido {
+    /// Caminho do executável verificado.
+    pub fn caminho(&self) -> &Path {
+        &self.caminho
+    }
+}
+
+static VERSAO_ANUNCIADA: Mutex<Option<String>> = Mutex::new(None);
+static CACHE_EXE: OnceLock<Mutex<HashMap<PathBuf, EntradaCacheExe>>> = OnceLock::new();
+
+#[cfg(test)]
+static RECALCULOS_TESTE: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+#[cfg(test)]
+fn registrar_recalculo_teste(caminho: &Path) {
+    let mapa = RECALCULOS_TESTE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guarda = mapa.lock().unwrap_or_else(|e| e.into_inner());
+    *guarda.entry(caminho.to_path_buf()).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+fn contagem_recalculos_para_teste(caminho: &Path) -> usize {
+    let Some(mapa) = RECALCULOS_TESTE.get() else {
+        return 0;
+    };
+    let guarda = mapa.lock().unwrap_or_else(|e| e.into_inner());
+    guarda.get(caminho).copied().unwrap_or(0)
+}
+
+/// Registra a versão do Claude anunciada pelo servidor no `bemvindo` (ou `None` para limpar).
+pub fn definir_versao_anunciada(versao: Option<&str>) {
+    let normalizada = versao
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let mut guarda = VERSAO_ANUNCIADA.lock().unwrap_or_else(|e| e.into_inner());
+    *guarda = normalizada;
+}
+
+/// Retorna a versão do Claude atualmente anunciada pelo servidor, se houver.
+pub fn versao_anunciada() -> Option<String> {
+    VERSAO_ANUNCIADA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn cache_exe() -> &'static Mutex<HashMap<PathBuf, EntradaCacheExe>> {
+    CACHE_EXE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sha256_valido(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn ler_verificado_conferido(dir: &Path) -> Result<Verificado, String> {
+    let caminho = dir.join(ARQUIVO_VERIFICADO);
+    let (mut arquivo, _) = os_impl::abrir_arquivo_com_guarda(&caminho, true)?;
+    let mut texto = String::new();
+    arquivo
+        .read_to_string(&mut texto)
+        .map_err(|e| format!("falha ao ler '{}': {e}", caminho.display()))?;
+    serde_json::from_str::<Verificado>(&texto)
+        .map_err(|e| format!("verificado.json inválido em '{}': {e}", caminho.display()))
+}
+
+fn calcular_sha256_pelo_handle(
+    arquivo: &mut File,
+    caminho: &Path,
+) -> Result<(String, u64), String> {
+    #[cfg(test)]
+    registrar_recalculo_teste(caminho);
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+
+    loop {
+        match arquivo.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!(
+                    "falha ao ler '{}' pelo handle: {e}",
+                    caminho.display()
+                ));
+            }
+        }
+    }
+
+    Ok((para_hex(&hasher.finalize()), total))
+}
+
+/// Abre `claude.exe` com share somente-leitura, recusa reparse points, confere versão
+/// anunciada e valida o SHA-256 pelo handle contra `verificado.json` (com cache em memória).
+pub fn abrir_conferido(pastas: &Pastas, versao: &str) -> Result<ExeConferido, String> {
+    if versao.is_empty() || versao != versao.trim() {
+        return Err(format!("versão do Claude inválida: '{versao}'"));
+    }
+    let dir = pasta_da_versao(pastas, versao)?;
+
+    if let Some(anunciada) = versao_anunciada() {
+        if anunciada != versao {
+            return Err(format!(
+                "versão do Claude '{versao}' difere da versão anunciada pelo servidor ('{anunciada}')"
+            ));
+        }
+    }
+
+    os_impl::verificar_diretorio_sem_reparse(&pastas.claude)?;
+    os_impl::verificar_diretorio_sem_reparse(&dir)?;
+
+    let exe = dir.join(NOME_BINARIO);
+    let (mut guarda, identidade) = os_impl::abrir_arquivo_com_guarda(&exe, false)?;
+    if identidade.tamanho == 0 {
+        return Err(format!("executável '{}' está vazio", exe.display()));
+    }
+
+    let verificado = ler_verificado_conferido(&dir)?;
+    let sha256_esperado = verificado.sha256.trim();
+    if !sha256_valido(sha256_esperado) {
+        return Err(format!(
+            "formato de SHA-256 inválido em '{}'",
+            dir.join(ARQUIVO_VERIFICADO).display()
+        ));
+    }
+    if verificado.size == 0 || verificado.size != identidade.tamanho {
+        return Err(format!(
+            "tamanho de '{}' ({} bytes) difere de verificado.json ({} bytes)",
+            exe.display(),
+            identidade.tamanho,
+            verificado.size
+        ));
+    }
+
+    let hash_em_cache = {
+        let cache = cache_exe().lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(&exe)
+            .filter(|entrada| entrada.identidade == identidade)
+            .map(|entrada| entrada.sha256.clone())
+    };
+
+    if let Some(hash_cache) = hash_em_cache {
+        if !hash_cache.eq_ignore_ascii_case(sha256_esperado) {
+            return Err(format!(
+                "checksum SHA-256 em cache de '{}' não confere com verificado.json",
+                exe.display()
+            ));
+        }
+        return Ok(ExeConferido {
+            caminho: exe,
+            _guarda: guarda,
+        });
+    }
+
+    let (sha256_calculado, bytes_lidos) = calcular_sha256_pelo_handle(&mut guarda, &exe)?;
+    if bytes_lidos != identidade.tamanho {
+        return Err(format!(
+            "leitura de '{}' divergiu do tamanho esperado ({bytes_lidos} != {})",
+            exe.display(),
+            identidade.tamanho
+        ));
+    }
+
+    if !sha256_calculado.eq_ignore_ascii_case(sha256_esperado) {
+        let mut cache = cache_exe().lock().unwrap_or_else(|e| e.into_inner());
+        cache.remove(&exe);
+        return Err(format!(
+            "checksum SHA-256 de '{}' não confere com verificado.json (esperado {sha256_esperado}, obtido {sha256_calculado})",
+            exe.display()
+        ));
+    }
+
+    {
+        let mut cache = cache_exe().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(
+            exe.clone(),
+            EntradaCacheExe {
+                identidade,
+                sha256: sha256_calculado,
+            },
+        );
+    }
+
+    Ok(ExeConferido {
+        caminho: exe,
+        _guarda: guarda,
+    })
+}
+
+#[cfg(windows)]
+mod os_impl {
+    use std::fs::File;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK,
+    };
+
+    use super::IdentidadeArquivo;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+
+    pub fn verificar_diretorio_sem_reparse(caminho: &Path) -> Result<(), String> {
+        let dir = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(caminho)
+            .map_err(|e| format!("falha ao abrir diretório '{}': {e}", caminho.display()))?;
+
+        let meta = dir
+            .metadata()
+            .map_err(|e| format!("falha ao inspecionar diretório '{}': {e}", caminho.display()))?;
+        let attrs = meta.file_attributes();
+
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "reparse point recusado no diretório '{}'",
+                caminho.display()
+            ));
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 || !meta.is_dir() {
+            return Err(format!(
+                "caminho '{}' não é um diretório regular",
+                caminho.display()
+            ));
+        }
+
+        let handle = HANDLE(dir.as_raw_handle());
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|e| {
+            format!(
+                "falha ao consultar informações do diretório '{}': {e}",
+                caminho.display()
+            )
+        })?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "reparse point recusado no diretório '{}'",
+                caminho.display()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(format!(
+                "caminho '{}' não é um diretório regular",
+                caminho.display()
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn abrir_arquivo_com_guarda(
+        caminho: &Path,
+        permitir_escrita_concorrente: bool,
+    ) -> Result<(File, IdentidadeArquivo), String> {
+        let share = if permitir_escrita_concorrente {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        } else {
+            FILE_SHARE_READ
+        };
+
+        let arquivo = OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(caminho)
+            .map_err(|e| format!("falha ao abrir arquivo '{}': {e}", caminho.display()))?;
+
+        let meta = arquivo
+            .metadata()
+            .map_err(|e| format!("falha ao obter metadados de '{}': {e}", caminho.display()))?;
+        let attrs_meta = meta.file_attributes();
+
+        if (attrs_meta & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "reparse point recusado em '{}'",
+                caminho.display()
+            ));
+        }
+        if (attrs_meta & FILE_ATTRIBUTE_DIRECTORY) != 0 || !meta.is_file() {
+            return Err(format!(
+                "caminho '{}' não é um arquivo regular",
+                caminho.display()
+            ));
+        }
+
+        let handle = HANDLE(arquivo.as_raw_handle());
+        let tipo = unsafe { GetFileType(handle) };
+        if tipo != FILE_TYPE_DISK {
+            return Err(format!(
+                "arquivo '{}' não é arquivo em disco",
+                caminho.display()
+            ));
+        }
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|e| {
+            format!(
+                "falha ao consultar informações de handle de '{}': {e}",
+                caminho.display()
+            )
+        })?;
+
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "reparse point recusado em '{}'",
+                caminho.display()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(format!(
+                "caminho '{}' não é um arquivo regular",
+                caminho.display()
+            ));
+        }
+        if info.nNumberOfLinks > 1 {
+            return Err(format!(
+                "arquivo '{}' possui múltiplos hard links ({})",
+                caminho.display(),
+                info.nNumberOfLinks
+            ));
+        }
+
+        let tamanho = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+        let mtime = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
+            | (info.ftLastWriteTime.dwLowDateTime as u64);
+        let indice_arquivo = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+
+        Ok((
+            arquivo,
+            IdentidadeArquivo {
+                tamanho,
+                mtime,
+                volume_serial: info.dwVolumeSerialNumber,
+                indice_arquivo,
+            },
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+mod os_impl {
+    use std::fs::File;
+    use std::path::Path;
+    use std::time::UNIX_EPOCH;
+
+    use super::IdentidadeArquivo;
+
+    pub fn verificar_diretorio_sem_reparse(caminho: &Path) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(caminho)
+            .map_err(|e| format!("falha ao inspecionar diretório '{}': {e}", caminho.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink recusado no diretório '{}'",
+                caminho.display()
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "caminho '{}' não é um diretório regular",
+                caminho.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn abrir_arquivo_com_guarda(
+        caminho: &Path,
+        _permitir_escrita_concorrente: bool,
+    ) -> Result<(File, IdentidadeArquivo), String> {
+        let lmeta = std::fs::symlink_metadata(caminho)
+            .map_err(|e| format!("falha ao inspecionar arquivo '{}': {e}", caminho.display()))?;
+        if lmeta.file_type().is_symlink() {
+            return Err(format!("symlink recusado em '{}'", caminho.display()));
+        }
+        if !lmeta.file_type().is_file() {
+            return Err(format!(
+                "caminho '{}' não é um arquivo regular",
+                caminho.display()
+            ));
+        }
+
+        let arquivo = OpenOptions::new()
+            .read(true)
+            .open(caminho)
+            .map_err(|e| format!("falha ao abrir arquivo '{}': {e}", caminho.display()))?;
+        let meta = arquivo
+            .metadata()
+            .map_err(|e| format!("falha ao obter metadados de '{}': {e}", caminho.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "caminho '{}' não é um arquivo regular",
+                caminho.display()
+            ));
+        }
+
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+
+        #[cfg(unix)]
+        let (volume_serial, indice_arquivo) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev() as u32, meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (volume_serial, indice_arquivo) = (0u32, 0u64);
+
+        Ok((
+            arquivo,
+            IdentidadeArquivo {
+                tamanho: meta.len(),
+                mtime,
+                volume_serial,
+                indice_arquivo,
+            },
+        ))
+    }
 }
 
 /// Verifica sem refazer hash se `claude.exe` e `verificado.json` existem com mesmo tamanho.
@@ -636,6 +1101,7 @@ fn limpar_versoes_antigas(pastas: &Pastas, versao_atual: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -839,6 +1305,190 @@ mod tests {
         let executou_2 = matches!(r2.unwrap(), DecisaoExclusiva::Executado);
         assert!(executou_1 ^ executou_2, "apenas uma chamada deve baixar");
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&pastas.base);
+    }
+
+    static TRAVA_VERSAO_TESTE: Mutex<()> = Mutex::new(());
+
+    struct GuardaVersaoAnunciada {
+        _trava: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl GuardaVersaoAnunciada {
+        fn nova() -> Self {
+            let trava = TRAVA_VERSAO_TESTE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            definir_versao_anunciada(None);
+            Self { _trava: trava }
+        }
+    }
+
+    impl Drop for GuardaVersaoAnunciada {
+        fn drop(&mut self) {
+            definir_versao_anunciada(None);
+        }
+    }
+
+    fn gravar_claude_conferivel(pastas: &Pastas, versao: &str, conteudo: &[u8]) -> PathBuf {
+        let dir = pastas.claude.join(versao);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(NOME_BINARIO);
+        std::fs::write(&exe, conteudo).unwrap();
+
+        let digest = Sha256::digest(conteudo);
+        let verificado = Verificado {
+            sha256: para_hex(&digest),
+            size: conteudo.len() as u64,
+        };
+        std::fs::write(
+            dir.join(ARQUIVO_VERIFICADO),
+            serde_json::to_string(&verificado).unwrap(),
+        )
+        .unwrap();
+        exe
+    }
+
+    #[test]
+    fn abrir_conferido_recusa_arquivo_trocado_com_mesmo_tamanho() {
+        let _v = GuardaVersaoAnunciada::nova();
+        let pastas = pastas_de_teste("trocado_mesmo_tamanho");
+        let exe = gravar_claude_conferivel(&pastas, "2.1.332", b"binario-original-001");
+
+        // 1) Troca antes de existir cache, mantendo o mesmo tamanho.
+        std::fs::write(&exe, b"binario-adulterado-1").unwrap();
+        assert_eq!(b"binario-original-001".len(), b"binario-adulterado-1".len());
+        let erro = abrir_conferido(&pastas, "2.1.332")
+            .expect_err("arquivo adulterado do mesmo tamanho deve ser recusado");
+        assert!(erro.contains("SHA-256"));
+
+        // 2) Regrava conteúdo válido, popula o cache, e depois troca mantendo tamanho.
+        let exe = gravar_claude_conferivel(&pastas, "2.1.332", b"binario-original-002");
+        let guarda = abrir_conferido(&pastas, "2.1.332")
+            .expect("abertura válida após restauração deve funcionar");
+        drop(guarda);
+
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(&exe, b"binario-adulterado-2").unwrap();
+        assert_eq!(b"binario-original-002".len(), b"binario-adulterado-2".len());
+        let erro_apos_cache = abrir_conferido(&pastas, "2.1.332")
+            .expect_err("arquivo trocado após cache deve ser recalculado e recusado");
+        assert!(erro_apos_cache.contains("SHA-256"));
+
+        // 3) Formato inválido de SHA-256 em verificado.json também é recusado.
+        std::fs::write(
+            exe.parent().unwrap().join(ARQUIVO_VERIFICADO),
+            serde_json::to_string(&Verificado {
+                sha256: "abc".into(),
+                size: b"binario-adulterado-2".len() as u64,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let erro_formato = abrir_conferido(&pastas, "2.1.332")
+            .expect_err("verificado.json com sha256 fora do formato esperado deve ser recusado");
+        assert!(erro_formato.contains("formato"));
+
+        let _ = std::fs::remove_dir_all(&pastas.base);
+    }
+
+    #[test]
+    fn abrir_conferido_recusa_versao_nao_anunciada() {
+        let _v = GuardaVersaoAnunciada::nova();
+        let pastas = pastas_de_teste("versao_anunciada");
+        gravar_claude_conferivel(&pastas, "2.1.331", b"versao-antiga");
+        gravar_claude_conferivel(&pastas, "2.1.332", b"versao-atual");
+
+        definir_versao_anunciada(Some("2.1.332"));
+        assert_eq!(versao_anunciada().as_deref(), Some("2.1.332"));
+
+        let erro = abrir_conferido(&pastas, "2.1.331")
+            .expect_err("versão diferente da anunciada deve ser recusada");
+        assert!(erro.contains("2.1.331") && erro.contains("2.1.332"));
+
+        let ok = abrir_conferido(&pastas, "2.1.332")
+            .expect("versão igual à anunciada deve ser aceita");
+        drop(ok);
+
+        definir_versao_anunciada(None);
+        assert_eq!(versao_anunciada(), None);
+        abrir_conferido(&pastas, "2.1.331")
+            .expect("sem versão anunciada, versão válida em disco é aceita");
+
+        let _ = std::fs::remove_dir_all(&pastas.base);
+    }
+
+    #[test]
+    fn abrir_conferido_segunda_abertura_usa_cache() {
+        let _v = GuardaVersaoAnunciada::nova();
+        let pastas = pastas_de_teste("cache_abertura");
+        let exe = gravar_claude_conferivel(&pastas, "2.1.332", b"conteudo-cache-v1");
+
+        let primeira = abrir_conferido(&pastas, "2.1.332").expect("primeira abertura");
+        assert_eq!(contagem_recalculos_para_teste(&exe), 1);
+
+        let segunda = abrir_conferido(&pastas, "2.1.332")
+            .expect("segunda abertura concorrente deve usar cache");
+        assert_eq!(
+            contagem_recalculos_para_teste(&exe),
+            1,
+            "segunda abertura não deve recalcular SHA-256"
+        );
+
+        drop(segunda);
+        drop(primeira);
+
+        std::thread::sleep(Duration::from_millis(30));
+        gravar_claude_conferivel(&pastas, "2.1.332", b"conteudo-cache-v2-novo");
+        let terceira = abrir_conferido(&pastas, "2.1.332")
+            .expect("abertura após atualização legítima deve recalcular e aceitar");
+        assert_eq!(contagem_recalculos_para_teste(&exe), 2);
+        drop(terceira);
+
+        let _ = std::fs::remove_dir_all(&pastas.base);
+    }
+
+    #[test]
+    fn abrir_conferido_bloqueia_escrita_e_exclusao_enquanto_guarda_vive() {
+        let _v = GuardaVersaoAnunciada::nova();
+        let pastas = pastas_de_teste("guarda_bloqueio");
+        let exe = gravar_claude_conferivel(&pastas, "2.1.332", b"executavel-protegido");
+
+        let guarda = abrir_conferido(&pastas, "2.1.332").expect("abertura com guarda");
+        assert_eq!(guarda.caminho(), exe.as_path());
+        assert_eq!(guarda.caminho, exe);
+
+        #[cfg(windows)]
+        {
+            assert!(
+                OpenOptions::new().write(true).open(&exe).is_err(),
+                "escrita deve falhar enquanto a guarda vive"
+            );
+            assert!(
+                std::fs::remove_file(&exe).is_err(),
+                "exclusão deve falhar enquanto a guarda vive"
+            );
+            assert!(
+                std::fs::rename(&exe, exe.with_extension("old")).is_err(),
+                "renomeação deve falhar enquanto a guarda vive"
+            );
+            assert!(
+                OpenOptions::new().read(true).open(&exe).is_ok(),
+                "leitura concorrente deve permanecer permitida"
+            );
+        }
+
+        drop(guarda);
+
+        assert!(
+            OpenOptions::new().write(true).open(&exe).is_ok(),
+            "escrita deve voltar a funcionar após soltar a guarda"
+        );
+        assert!(
+            std::fs::remove_file(&exe).is_ok(),
+            "exclusão deve voltar a funcionar após soltar a guarda"
+        );
 
         let _ = std::fs::remove_dir_all(&pastas.base);
     }
