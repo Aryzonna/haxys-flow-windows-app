@@ -305,8 +305,20 @@ pub fn trocar_marcadores(texto: &str, marcadores: &Marcadores) -> Result<String,
     Ok(resultado)
 }
 
+const PREFIXO_TOKEN_PORTAO: &str = "sk-ant-oat01-";
+const TAMANHO_SUFIXO_TOKEN_PORTAO: usize = 43;
+const CAMINHO_API_PORTAO: &str = "/motor/api";
+const ERRO_ENV_PORTAO: &str = "variáveis de ambiente do portão violam a política de origem";
+
 /// Indica se uma variável de ambiente enviada pelo servidor pode ser repassada ao `claude.exe`.
 pub fn chave_env_permitida(chave: &str) -> bool {
+    if chave.eq_ignore_ascii_case("CLAUDE_CODE_OAUTH_SCOPES")
+        || chave.eq_ignore_ascii_case("ANTHROPIC_API_KEY")
+        || chave.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN")
+    {
+        return false;
+    }
+
     chave.starts_with("CLAUDE_CODE_")
         || chave.starts_with("CLAUDE_AGENT_SDK_")
         || chave.starts_with("ANTHROPIC_")
@@ -318,6 +330,128 @@ pub fn chave_env_permitida(chave: &str) -> bool {
 fn eh_chave_reservada(chave: &str) -> bool {
     let upper = chave.to_ascii_uppercase();
     CHAVES_RESERVADAS_UPPER.contains(&upper.as_str())
+}
+
+fn obter_chave_unica_exata<'a>(
+    env: &'a BTreeMap<String, String>,
+    nome_exato: &str,
+) -> Result<&'a str, String> {
+    let mut encontrada: Option<(&str, &str)> = None;
+    for (chave, valor) in env {
+        if chave.eq_ignore_ascii_case(nome_exato) {
+            if encontrada.is_some() {
+                return Err(ERRO_ENV_PORTAO.into());
+            }
+            encontrada = Some((chave.as_str(), valor.as_str()));
+        }
+    }
+
+    match encontrada {
+        Some((chave, valor)) if chave == nome_exato => Ok(valor),
+        _ => Err(ERRO_ENV_PORTAO.into()),
+    }
+}
+
+fn token_portao_valido(token: &str) -> bool {
+    let Some(sufixo) = token.strip_prefix(PREFIXO_TOKEN_PORTAO) else {
+        return false;
+    };
+    sufixo.len() == TAMANHO_SUFIXO_TOKEN_PORTAO
+        && sufixo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn host_eh_loopback(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Some(ipv6_str) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Ok(ip) = ipv6_str.parse::<std::net::Ipv6Addr>() {
+            return ip.is_loopback();
+        }
+    }
+    false
+}
+
+/// Valida o par `ANTHROPIC_BASE_URL` e `CLAUDE_CODE_OAUTH_TOKEN` do portão contra a conexão pareada.
+pub fn validar_env_do_portao(
+    env_abrir: &BTreeMap<String, String>,
+    url_ws: &str,
+) -> Result<(), String> {
+    let base_raw = obter_chave_unica_exata(env_abrir, "ANTHROPIC_BASE_URL")?;
+    let token = obter_chave_unica_exata(env_abrir, "CLAUDE_CODE_OAUTH_TOKEN")?;
+
+    if !token_portao_valido(token) {
+        return Err(ERRO_ENV_PORTAO.into());
+    }
+
+    if base_raw != base_raw.trim()
+        || base_raw.chars().any(char::is_control)
+        || base_raw.contains("/.")
+        || base_raw.contains('@')
+    {
+        return Err(ERRO_ENV_PORTAO.into());
+    }
+
+    let ws_url = url_ws
+        .trim()
+        .parse::<tauri::Url>()
+        .map_err(|_| ERRO_ENV_PORTAO.to_string())?;
+    let esquema_esperado = match ws_url.scheme() {
+        "wss" => "https",
+        "ws" => "http",
+        _ => return Err(ERRO_ENV_PORTAO.into()),
+    };
+
+    let base_url = base_raw
+        .parse::<tauri::Url>()
+        .map_err(|_| ERRO_ENV_PORTAO.to_string())?;
+
+    if !ws_url.username().is_empty()
+        || ws_url.password().is_some()
+        || !base_url.username().is_empty()
+        || base_url.password().is_some()
+        || base_url.as_str().contains('@')
+    {
+        return Err(ERRO_ENV_PORTAO.into());
+    }
+
+    if base_url.scheme() != esquema_esperado {
+        return Err(ERRO_ENV_PORTAO.into());
+    }
+
+    let (Some(ws_host), Some(base_host)) = (ws_url.host_str(), base_url.host_str()) else {
+        return Err(ERRO_ENV_PORTAO.into());
+    };
+    if ws_host.is_empty() || base_host != ws_host {
+        return Err(ERRO_ENV_PORTAO.into());
+    }
+
+    let (Some(ws_porta), Some(base_porta)) =
+        (ws_url.port_or_known_default(), base_url.port_or_known_default())
+    else {
+        return Err(ERRO_ENV_PORTAO.into());
+    };
+    if base_porta != ws_porta {
+        return Err(ERRO_ENV_PORTAO.into());
+    }
+
+    if base_url.scheme() == "http" && !host_eh_loopback(base_host) {
+        return Err(ERRO_ENV_PORTAO.into());
+    }
+
+    if base_url.path() != CAMINHO_API_PORTAO
+        || base_url.query().is_some()
+        || base_url.fragment().is_some()
+    {
+        return Err(ERRO_ENV_PORTAO.into());
+    }
+
+    Ok(())
 }
 
 /// Monta o ambiente completo do processo do zero, isolando perfil, `PATH` e `TEMP`.
@@ -569,6 +703,17 @@ mod tests {
         env_abrir.insert("CLAUDE_CODE_SSE_PORT".into(), "1234".into());
         env_abrir.insert("CLAUDE_AGENT_SDK_VERSION".into(), "1.0".into());
         env_abrir.insert("ANTHROPIC_API_KEY".into(), "sk-ant".into());
+        env_abrir.insert("ANTHROPIC_AUTH_TOKEN".into(), "tok-auth".into());
+        env_abrir.insert("CLAUDE_CODE_OAUTH_SCOPES".into(), "user:inference".into());
+        env_abrir.insert("claude_code_oauth_scopes".into(), "org:create_api_key".into());
+        env_abrir.insert(
+            "ANTHROPIC_BASE_URL".into(),
+            "https://flow.example/motor/api".into(),
+        );
+        env_abrir.insert(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            "sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        );
         env_abrir.insert("MCP_TIMEOUT".into(), "5000".into());
         env_abrir.insert("DISABLE_TELEMETRY".into(), "1".into());
         env_abrir.insert("MAX_THINKING_TOKENS".into(), "8000".into());
@@ -624,7 +769,18 @@ mod tests {
             env.get("CLAUDE_AGENT_SDK_VERSION").map(String::as_str),
             Some("1.0")
         );
-        assert_eq!(env.get("ANTHROPIC_API_KEY").map(String::as_str), Some("sk-ant"));
+        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        assert!(!env.contains_key("CLAUDE_CODE_OAUTH_SCOPES"));
+        assert!(!env.contains_key("claude_code_oauth_scopes"));
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("https://flow.example/motor/api")
+        );
+        assert_eq!(
+            env.get("CLAUDE_CODE_OAUTH_TOKEN").map(String::as_str),
+            Some("sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        );
         assert_eq!(env.get("MCP_TIMEOUT").map(String::as_str), Some("5000"));
         assert_eq!(env.get("DISABLE_TELEMETRY").map(String::as_str), Some("1"));
         assert_eq!(env.get("MAX_THINKING_TOKENS").map(String::as_str), Some("8000"));
@@ -645,6 +801,217 @@ mod tests {
         assert_eq!(
             saida,
             format!("{linha_user}\n{linha_http}\n{linha_interrupt}\n")
+        );
+    }
+
+    fn env_portao_valido(base_url: &str) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert("ANTHROPIC_BASE_URL".into(), base_url.into());
+        env.insert(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde".into(),
+        );
+        env
+    }
+
+    #[test]
+    fn chave_env_permitida_nega_escopos_e_chaves_diretas_sem_distincao_de_caixa() {
+        for negada in [
+            "CLAUDE_CODE_OAUTH_SCOPES",
+            "claude_code_oauth_scopes",
+            "Claude_Code_Oauth_Scopes",
+            "ANTHROPIC_API_KEY",
+            "anthropic_api_key",
+            "Anthropic_Api_Key",
+            "ANTHROPIC_AUTH_TOKEN",
+            "anthropic_auth_token",
+            "Anthropic_Auth_Token",
+        ] {
+            assert!(!chave_env_permitida(negada), "deveria negar {negada}");
+        }
+
+        assert!(chave_env_permitida("ANTHROPIC_BASE_URL"));
+        assert!(chave_env_permitida("CLAUDE_CODE_OAUTH_TOKEN"));
+    }
+
+    #[test]
+    fn validar_env_do_portao_aceita_origem_https_e_http_loopback() {
+        let https_ok = env_portao_valido("https://flow2.haxys.com.br/motor/api");
+        assert!(validar_env_do_portao(&https_ok, "wss://flow2.haxys.com.br/motor/tunel").is_ok());
+
+        let https_normalizada = env_portao_valido("https://Flow2.Haxys.COM.BR:443/motor/api");
+        assert!(
+            validar_env_do_portao(&https_normalizada, "wss://flow2.haxys.com.br/motor/tunel")
+                .is_ok()
+        );
+
+        let https_porta_custom = env_portao_valido("https://flow2.haxys.com.br:8443/motor/api");
+        assert!(
+            validar_env_do_portao(&https_porta_custom, "wss://flow2.haxys.com.br:8443/motor/tunel")
+                .is_ok()
+        );
+
+        let http_localhost = env_portao_valido("http://localhost:3000/motor/api");
+        assert!(validar_env_do_portao(&http_localhost, "ws://localhost:3000/motor/tunel").is_ok());
+
+        let http_ipv4 = env_portao_valido("http://127.0.0.1:3000/motor/api");
+        assert!(validar_env_do_portao(&http_ipv4, "ws://127.0.0.1:3000/motor/tunel").is_ok());
+
+        let http_ipv6 = env_portao_valido("http://[::1]:3000/motor/api");
+        assert!(validar_env_do_portao(&http_ipv6, "ws://[::1]:3000/motor/tunel").is_ok());
+    }
+
+    #[test]
+    fn validar_env_do_portao_recusa_origens_e_caminhos_fora_da_politica() {
+        let casos = [
+            (
+                "outro host",
+                "https://api.anthropic.com/motor/api",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "subdominio diferente",
+                "https://evil.flow2.haxys.com.br/motor/api",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "outra porta https",
+                "https://flow2.haxys.com.br:8443/motor/api",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "outra porta loopback",
+                "http://localhost:3001/motor/api",
+                "ws://localhost:3000/motor/tunel",
+            ),
+            (
+                "downgrade wss para http",
+                "http://localhost:3000/motor/api",
+                "wss://localhost:3000/motor/tunel",
+            ),
+            (
+                "http fora de loopback",
+                "http://flow2.haxys.com.br/motor/api",
+                "ws://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "userinfo completo",
+                "https://user:secret@flow2.haxys.com.br/motor/api",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "userinfo vazio com arroba",
+                "https://@flow2.haxys.com.br/motor/api",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "query preenchida",
+                "https://flow2.haxys.com.br/motor/api?a=1",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "query vazia",
+                "https://flow2.haxys.com.br/motor/api?",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "fragmento",
+                "https://flow2.haxys.com.br/motor/api#secao",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "path com barra final",
+                "https://flow2.haxys.com.br/motor/api/",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "path diferente",
+                "https://flow2.haxys.com.br/v1/messages",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+            (
+                "path com dot segment",
+                "https://flow2.haxys.com.br/motor/api/../api",
+                "wss://flow2.haxys.com.br/motor/tunel",
+            ),
+        ];
+
+        for (nome, base_url, url_ws) in casos {
+            let env = env_portao_valido(base_url);
+            let err = validar_env_do_portao(&env, url_ws)
+                .expect_err(&format!("esperava recusa para {nome}"));
+            assert_eq!(err, ERRO_ENV_PORTAO, "erro deve ser fixo em {nome}");
+            assert!(!err.contains(base_url));
+            assert!(!err.contains(url_ws));
+        }
+    }
+
+    #[test]
+    fn validar_env_do_portao_recusa_token_invalido_e_duplicata_por_caixa() {
+        let ws = "wss://flow2.haxys.com.br/motor/tunel";
+
+        for token_ruim in [
+            "",
+            "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde",
+            "sk-ant-oat01-curto",
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdef",
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd=",
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_+abcde",
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_/abcde",
+        ] {
+            let mut env = BTreeMap::new();
+            env.insert(
+                "ANTHROPIC_BASE_URL".into(),
+                "https://flow2.haxys.com.br/motor/api".into(),
+            );
+            env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), token_ruim.into());
+            let err = validar_env_do_portao(&env, ws).expect_err("token inválido deve falhar");
+            assert_eq!(err, ERRO_ENV_PORTAO);
+            if !token_ruim.is_empty() {
+                assert!(!err.contains(token_ruim));
+            }
+        }
+
+        let mut sem_base = BTreeMap::new();
+        sem_base.insert(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde".into(),
+        );
+        assert_eq!(validar_env_do_portao(&sem_base, ws), Err(ERRO_ENV_PORTAO.into()));
+
+        let mut sem_token = BTreeMap::new();
+        sem_token.insert(
+            "ANTHROPIC_BASE_URL".into(),
+            "https://flow2.haxys.com.br/motor/api".into(),
+        );
+        assert_eq!(validar_env_do_portao(&sem_token, ws), Err(ERRO_ENV_PORTAO.into()));
+
+        let mut dup_base = env_portao_valido("https://flow2.haxys.com.br/motor/api");
+        dup_base.insert(
+            "anthropic_base_url".into(),
+            "https://flow2.haxys.com.br/motor/api".into(),
+        );
+        assert_eq!(validar_env_do_portao(&dup_base, ws), Err(ERRO_ENV_PORTAO.into()));
+
+        let mut dup_token = env_portao_valido("https://flow2.haxys.com.br/motor/api");
+        dup_token.insert(
+            "claude_code_oauth_token".into(),
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde".into(),
+        );
+        assert_eq!(validar_env_do_portao(&dup_token, ws), Err(ERRO_ENV_PORTAO.into()));
+
+        let mut apenas_minuscula = BTreeMap::new();
+        apenas_minuscula.insert(
+            "anthropic_base_url".into(),
+            "https://flow2.haxys.com.br/motor/api".into(),
+        );
+        apenas_minuscula.insert(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            "sk-ant-oat01-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde".into(),
+        );
+        assert_eq!(
+            validar_env_do_portao(&apenas_minuscula, ws),
+            Err(ERRO_ENV_PORTAO.into())
         );
     }
 }
