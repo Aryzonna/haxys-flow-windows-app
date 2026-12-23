@@ -6,16 +6,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 
 use super::claude;
+use super::isolamento::{Isolamento, ProcessoIsolado};
 use super::pastas::{self, Pastas};
 use super::politica::{self, Marcadores};
 use super::protocolo::{
@@ -25,7 +24,6 @@ use super::protocolo::{
 /// Limite máximo simultâneo de processos `claude.exe` abertos pelo túnel.
 pub const MAX_PROCESSOS: u32 = 3;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PRAZO_SIGTERM: Duration = Duration::from_secs(3);
 const PRAZO_MATAR_TODOS: Duration = Duration::from_secs(5);
 const LIMITE_FILA_PENDENTE: usize = 1024;
@@ -58,6 +56,7 @@ struct EstadoInterno {
 #[derive(Clone)]
 pub struct GerenciadorDeProcessos {
     pastas: Pastas,
+    isolamento: Arc<Result<Isolamento, String>>,
     saida: mpsc::Sender<MensagemDoComputador>,
     estado: Arc<Mutex<EstadoInterno>>,
     plugins: Arc<std::sync::Mutex<HashMap<String, PathBuf>>>,
@@ -66,12 +65,17 @@ pub struct GerenciadorDeProcessos {
 
 impl GerenciadorDeProcessos {
     /// Cria o gerenciador carregando os hashes de plugins já prontos em disco.
-    pub fn novo(pastas: Pastas, saida: mpsc::Sender<MensagemDoComputador>) -> Self {
+    pub fn novo(
+        pastas: Pastas,
+        isolamento: Arc<Result<Isolamento, String>>,
+        saida: mpsc::Sender<MensagemDoComputador>,
+    ) -> Self {
         let plugins_iniciais = escanear_plugins_prontos(&pastas.plugins);
         let (contagem_tx, _) = watch::channel(0);
 
         Self {
             pastas,
+            isolamento,
             saida,
             estado: Arc::new(Mutex::new(EstadoInterno {
                 ativos: HashMap::new(),
@@ -328,6 +332,16 @@ impl GerenciadorDeProcessos {
             ));
         }
 
+        let isolamento = match self.isolamento.as_ref() {
+            Ok(iso) => iso,
+            Err(msg) => {
+                return Err((
+                    MotivoDaFalhaNoComputador::Erro,
+                    format!("isolamento indisponível: {msg}"),
+                ));
+            }
+        };
+
         let args_conferidos = politica::conferir_args(args)
             .map_err(|e| (MotivoDaFalhaNoComputador::Politica, e))?;
 
@@ -380,58 +394,54 @@ impl GerenciadorDeProcessos {
             }
         }
 
-        let git_bash = politica::encontrar_git_bash();
-        let env_final = politica::montar_env(
-            &env_filtrado,
-            &self.pastas,
-            &config_abs,
-            git_bash.as_deref(),
-        );
+        let env_final = politica::montar_env(&env_filtrado, &self.pastas, &config_abs);
 
         let exe = claude::caminho_do_claude(&self.pastas, versao_do_claude);
-        let mut cmd = Command::new(&exe);
-        cmd.args(&args_finais)
-            .current_dir(&cwd_abs)
-            .env_clear()
-            .envs(&env_final)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut proc_isolado = isolamento
+            .abrir(&exe, &args_finais, &cwd_abs, &env_final)
+            .map_err(|e| {
+                (
+                    MotivoDaFalhaNoComputador::Erro,
+                    format!("falha ao abrir claude.exe: {e}"),
+                )
+            })?;
+
+        let pid = proc_isolado.pid();
 
         #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let job = prender_no_job_object(proc_isolado.handle_bruto());
 
-        let mut child = cmd.spawn().map_err(|e| {
-            (
-                MotivoDaFalhaNoComputador::Erro,
-                format!("falha ao abrir claude.exe: {e}"),
-            )
-        })?;
+        let (child_stdin, child_stdout, child_stderr) = match (
+            proc_isolado.stdin.take(),
+            proc_isolado.stdout.take(),
+            proc_isolado.stderr.take(),
+        ) {
+            (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+            (stdin, stdout, _) => {
+                let _ = proc_isolado.matar();
+                let ausente = if stdin.is_none() {
+                    "stdin"
+                } else if stdout.is_none() {
+                    "stdout"
+                } else {
+                    "stderr"
+                };
+                return Err((
+                    MotivoDaFalhaNoComputador::Erro,
+                    format!("pipe {ausente} do processo não disponível"),
+                ));
+            }
+        };
 
-        let pid = child.id().unwrap_or(0);
+        if let Err(e) = proc_isolado.retomar() {
+            let _ = proc_isolado.matar();
+            return Err((
+                MotivoDaFalhaNoComputador::Erro,
+                format!("falha ao retomar claude.exe: {e}"),
+            ));
+        }
 
-        #[cfg(windows)]
-        let job = prender_no_job_object(&child);
-
-        let child_stdin = child.stdin.take().ok_or_else(|| {
-            (
-                MotivoDaFalhaNoComputador::Erro,
-                "pipe stdin do processo não disponível".to_string(),
-            )
-        })?;
-        let child_stdout = child.stdout.take().ok_or_else(|| {
-            (
-                MotivoDaFalhaNoComputador::Erro,
-                "pipe stdout do processo não disponível".to_string(),
-            )
-        })?;
-        let child_stderr = child.stderr.take().ok_or_else(|| {
-            (
-                MotivoDaFalhaNoComputador::Erro,
-                "pipe stderr do processo não disponível".to_string(),
-            )
-        })?;
+        let proc_isolado = Arc::new(proc_isolado);
 
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
         let (morte_tx, morte_rx) = mpsc::unbounded_channel();
@@ -488,14 +498,14 @@ impl GerenciadorDeProcessos {
             #[cfg(windows)]
             let _job = job;
 
-            let status = esperar_processo(child, morte_rx).await;
+            let resultado = esperar_processo(proc_isolado, morte_rx).await;
 
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             stdin_task.abort();
 
-            let codigo = match status {
-                Ok(s) => s.code(),
+            let codigo = match resultado {
+                Ok(c) => c,
                 Err(e) => {
                     crate::log_warn!(
                         "motor/processos: erro ao aguardar saída de '{id_proc}': {e}"
@@ -595,27 +605,33 @@ impl GerenciadorDeProcessos {
 }
 
 async fn esperar_processo(
-    mut child: Child,
+    processo: Arc<ProcessoIsolado>,
     mut morte_rx: mpsc::UnboundedReceiver<ComandoMorte>,
-) -> std::io::Result<std::process::ExitStatus> {
+) -> Result<Option<i32>, String> {
     let mut prazo_sigterm: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    let mut espera = std::pin::pin!(processo.esperar());
 
     loop {
         tokio::select! {
-            status = child.wait() => {
-                return status;
+            res = &mut espera => {
+                return res;
             }
             cmd = morte_rx.recv() => {
                 match cmd {
                     Some(ComandoMorte::Kill) => {
-                        let _ = child.start_kill();
+                        if let Err(e) = processo.matar() {
+                            crate::log_warn!("motor/processos: falha ao matar processo: {e}");
+                        }
+                        return espera.await;
                     }
                     Some(ComandoMorte::Term) => {
                         if prazo_sigterm.is_none() {
                             prazo_sigterm = Some(Box::pin(tokio::time::sleep(PRAZO_SIGTERM)));
                         }
                     }
-                    None => {}
+                    None => {
+                        return espera.await;
+                    }
                 }
             }
             _ = async {
@@ -625,17 +641,23 @@ async fn esperar_processo(
                 }
             } => {
                 prazo_sigterm = None;
-                let _ = child.start_kill();
+                if let Err(e) = processo.matar() {
+                    crate::log_warn!("motor/processos: falha ao encerrar processo após SIGTERM: {e}");
+                }
+                return espera.await;
             }
         }
     }
 }
 
-fn iniciar_escritor_stdin(
-    mut stdin: tokio::process::ChildStdin,
+fn iniciar_escritor_stdin<W>(
+    mut stdin: W,
     mut rx: mpsc::UnboundedReceiver<ItemDeStdin>,
     processo_id: String,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     tokio::spawn(async move {
         while let Some(item) = rx.recv().await {
             match item {
@@ -815,16 +837,17 @@ impl Drop for JobObject {
 }
 
 #[cfg(windows)]
-fn prender_no_job_object(child: &Child) -> Option<JobObject> {
+fn prender_no_job_object(processo: windows::Win32::Foundation::HANDLE) -> Option<JobObject> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    let raw_proc = child.raw_handle()?;
+    if processo.is_invalid() {
+        return None;
+    }
     unsafe {
         let job = match CreateJobObjectW(None, PCWSTR::null()) {
             Ok(h) => h,
@@ -848,7 +871,7 @@ fn prender_no_job_object(child: &Child) -> Option<JobObject> {
             return None;
         }
 
-        if let Err(e) = AssignProcessToJobObject(job, HANDLE(raw_proc)) {
+        if let Err(e) = AssignProcessToJobObject(job, processo) {
             crate::log_warn!("motor/processos: AssignProcessToJobObject falhou: {e}");
             return None;
         }
@@ -872,7 +895,11 @@ mod tests {
         pastas.criar_todas().unwrap();
 
         let (tx, mut rx) = mpsc::channel(16);
-        let ger = GerenciadorDeProcessos::novo(pastas.clone(), tx);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("isolamento não preparado no teste".into())),
+            tx,
+        );
 
         ger.tratar(MensagemParaOComputador::Arquivo {
             processo_id: "p1".into(),
@@ -938,5 +965,78 @@ mod tests {
         assert_eq!(ger.contagem(), 0);
 
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn abrir_falha_quando_isolamento_indisponivel() {
+        let raiz = std::env::temp_dir().join(format!(
+            "haxys_motor_proc_iso_teste_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+
+        let dir_claude = pastas.claude.join("1.0.0");
+        std::fs::create_dir_all(&dir_claude).unwrap();
+        std::fs::write(dir_claude.join("claude.exe"), b"dummy").unwrap();
+        std::fs::write(
+            dir_claude.join("verificado.json"),
+            r#"{"sha256":"abc123","size":5}"#,
+        )
+        .unwrap();
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("AppContainer bloqueado".into())),
+            tx,
+        );
+
+        ger.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p_iso".into(),
+            versao_do_claude: "1.0.0".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+
+        let resp = rx.recv().await.unwrap();
+        assert_eq!(
+            resp,
+            MensagemDoComputador::Falha {
+                processo_id: "p_iso".into(),
+                motivo: MotivoDaFalhaNoComputador::Erro,
+                detalhe: Some("isolamento indisponível: AppContainer bloqueado".into()),
+            }
+        );
+        assert!(!pastas.sessoes.join("p_iso").exists());
+        assert!(!pastas.trabalho.join("ag1").exists());
+        assert_eq!(ger.contagem(), 0);
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn escritor_stdin_generalizado_filtra_e_escreve() {
+        use tokio::io::AsyncReadExt;
+
+        let (escrita, mut leitura) = tokio::io::duplex(512);
+        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+        let tarefa = iniciar_escritor_stdin(escrita, stdin_rx, "p_stdin".into());
+
+        stdin_tx
+            .send(ItemDeStdin::Dados(
+                "{\"type\":\"control_request\",\"request\":{\"subtype\":\"mcp_set_servers\",\"servers\":{\"x\":{\"command\":\"cmd.exe\"}}}}\n{\"type\":\"user\"}\n".into(),
+            ))
+            .unwrap();
+        stdin_tx.send(ItemDeStdin::Fechar).unwrap();
+
+        let mut buf = Vec::new();
+        leitura.read_to_end(&mut buf).await.unwrap();
+        tarefa.await.unwrap();
+
+        assert_eq!(String::from_utf8_lossy(&buf), "{\"type\":\"user\"}\n");
     }
 }
