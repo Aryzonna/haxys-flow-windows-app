@@ -4,8 +4,9 @@
 //! `<unidade do sistema>\HaxysFlow-<hash>` (para funcionar com token enfraquecido), enquanto
 //! `pareamento.json` e dados exclusivos do app permanecem em `<app_local_data_dir>/motor`.
 
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -220,7 +221,18 @@ impl Pastas {
                                 pode_apagar_trabalho = false;
                             }
                         }
-                        Ok(false) => {}
+                        Ok(false) => {
+                            if let Err(e) = mesclar_trabalho_antigo_sem_sobrescrever(
+                                &trabalho_antigo,
+                                &self.trabalho,
+                            ) {
+                                crate::log_warn!(
+                                    "motor/pastas: falha ao retomar migração de '{}': {e}",
+                                    trabalho_antigo.display()
+                                );
+                                pode_apagar_trabalho = false;
+                            }
+                        }
                         Err(e) => {
                             crate::log_warn!(
                                 "motor/pastas: falha ao verificar novo trabalho '{}': {e}",
@@ -287,7 +299,7 @@ fn eh_atalho_de_pasta(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn remover_sem_seguir_links(caminho: &Path) -> Result<(), String> {
+pub(super) fn remover_sem_seguir_links(caminho: &Path) -> Result<(), String> {
     let meta = match std::fs::symlink_metadata(caminho) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -400,6 +412,328 @@ fn mover_conteudo_sem_seguir_links(origem_dir: &Path, destino_dir: &Path) -> Res
         }
     }
     Ok(())
+}
+
+static MIGRACAO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sha256_arquivo(caminho: &Path) -> Result<[u8; 32], String> {
+    let mut arquivo = File::open(caminho).map_err(|e| {
+        format!(
+            "falha ao abrir '{}' para conferir SHA-256: {e}",
+            caminho.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = arquivo.read(&mut buf).map_err(|e| {
+            format!(
+                "falha ao ler '{}' para conferir SHA-256: {e}",
+                caminho.display()
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn arquivos_regulares_iguais(
+    a: &Path,
+    meta_a: &std::fs::Metadata,
+    b: &Path,
+    meta_b: &std::fs::Metadata,
+) -> Result<bool, String> {
+    if meta_a.len() != meta_b.len() {
+        return Ok(false);
+    }
+    Ok(sha256_arquivo(a)? == sha256_arquivo(b)?)
+}
+
+fn proximo_caminho_antigo(dest_caminho: &Path) -> Result<PathBuf, String> {
+    let nome_base = dest_caminho
+        .file_name()
+        .ok_or_else(|| format!("caminho sem nome de arquivo: '{}'", dest_caminho.display()))?;
+    for n in 1u64..=10_000 {
+        let mut nome = nome_base.to_os_string();
+        nome.push(format!(".antigo-{n}"));
+        let candidato = dest_caminho.with_file_name(nome);
+        match std::fs::symlink_metadata(&candidato) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidato),
+            Err(e) => {
+                return Err(format!(
+                    "falha ao inspecionar caminho de conflito '{}': {e}",
+                    candidato.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "limite de sufixos .antigo-<n> atingido para '{}'",
+        dest_caminho.display()
+    ))
+}
+
+fn copiar_arquivo_exclusivo(origem: &Path, destino: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(destino) {
+        Ok(_) => {
+            return Err(format!(
+                "destino '{}' já existe e não será sobrescrito",
+                destino.display()
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "falha ao inspecionar destino '{}': {e}",
+                destino.display()
+            ));
+        }
+    }
+
+    let pai = destino.parent().ok_or_else(|| {
+        format!(
+            "destino '{}' não possui diretório pai",
+            destino.display()
+        )
+    })?;
+    let seq = MIGRACAO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_caminho = pai.join(format!(".haxys-migrar-{}-{seq}.tmp", std::process::id()));
+
+    let copia_res = (|| -> Result<(), String> {
+        let mut src = File::open(origem)
+            .map_err(|e| format!("falha ao abrir origem '{}': {e}", origem.display()))?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_caminho)
+            .map_err(|e| {
+                format!(
+                    "falha ao criar temporário '{}': {e}",
+                    tmp_caminho.display()
+                )
+            })?;
+        std::io::copy(&mut src, &mut dst).map_err(|e| {
+            format!(
+                "falha ao copiar '{}' para '{}': {e}",
+                origem.display(),
+                destino.display()
+            )
+        })?;
+        dst.flush().map_err(|e| {
+            format!(
+                "falha ao gravar temporário '{}': {e}",
+                tmp_caminho.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if let Err(e) = copia_res {
+        let _ = std::fs::remove_file(&tmp_caminho);
+        return Err(e);
+    }
+
+    match std::fs::symlink_metadata(destino) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp_caminho);
+            return Err(format!(
+                "destino '{}' surgiu durante a cópia e não será sobrescrito",
+                destino.display()
+            ));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_caminho);
+            return Err(format!(
+                "falha ao conferir destino '{}': {e}",
+                destino.display()
+            ));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_caminho, destino) {
+        let _ = std::fs::remove_file(&tmp_caminho);
+        return Err(format!(
+            "falha ao concluir gravação de '{}': {e}",
+            destino.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn mesclar_dir_sem_sobrescrever(
+    origem_dir: &Path,
+    destino_dir: &Path,
+    rel_dir: &Path,
+    destinos_divergentes: &mut HashMap<PathBuf, PathBuf>,
+) -> Result<(), String> {
+    let entradas = std::fs::read_dir(origem_dir)
+        .map_err(|e| format!("falha ao listar '{}': {e}", origem_dir.display()))?;
+    for entrada in entradas {
+        let entrada = entrada
+            .map_err(|e| format!("falha ao ler entrada de '{}': {e}", origem_dir.display()))?;
+        let nome = entrada.file_name();
+        let orig_caminho = entrada.path();
+        let orig_meta = std::fs::symlink_metadata(&orig_caminho)
+            .map_err(|e| format!("falha ao inspecionar '{}': {e}", orig_caminho.display()))?;
+        if eh_reparse_ou_symlink(&orig_meta) {
+            continue;
+        }
+
+        let rel_caminho = rel_dir.join(&nome);
+        let dest_caminho = destino_dir.join(&nome);
+
+        if orig_meta.is_dir() {
+            match std::fs::symlink_metadata(&dest_caminho) {
+                Ok(dest_meta) => {
+                    if eh_reparse_ou_symlink(&dest_meta) || !dest_meta.is_dir() {
+                        return Err(format!(
+                            "conflito na migração: destino '{}' já existe e não é diretório regular",
+                            dest_caminho.display()
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    std::fs::create_dir(&dest_caminho)
+                        .map_err(|err| format!("falha ao criar '{}': {err}", dest_caminho.display()))?;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "falha ao inspecionar destino '{}': {e}",
+                        dest_caminho.display()
+                    ));
+                }
+            }
+            mesclar_dir_sem_sobrescrever(
+                &orig_caminho,
+                &dest_caminho,
+                &rel_caminho,
+                destinos_divergentes,
+            )?;
+        } else if orig_meta.is_file() {
+            match std::fs::symlink_metadata(&dest_caminho) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    copiar_arquivo_exclusivo(&orig_caminho, &dest_caminho)?;
+                }
+                Ok(dest_meta) => {
+                    if eh_reparse_ou_symlink(&dest_meta) {
+                        return Err(format!(
+                            "conflito na migração: destino '{}' é link ou reparse point",
+                            dest_caminho.display()
+                        ));
+                    }
+                    if dest_meta.is_file()
+                        && arquivos_regulares_iguais(
+                            &orig_caminho,
+                            &orig_meta,
+                            &dest_caminho,
+                            &dest_meta,
+                        )?
+                    {
+                        continue;
+                    }
+                    let dest_antigo = proximo_caminho_antigo(&dest_caminho)?;
+                    copiar_arquivo_exclusivo(&orig_caminho, &dest_antigo)?;
+                    destinos_divergentes.insert(rel_caminho, dest_antigo);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "falha ao inspecionar destino '{}': {e}",
+                        dest_caminho.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verificar_arquivos_regulares_migrados(
+    origem_dir: &Path,
+    destino_raiz: &Path,
+    rel_dir: &Path,
+    destinos_divergentes: &HashMap<PathBuf, PathBuf>,
+) -> Result<(), String> {
+    let entradas = std::fs::read_dir(origem_dir)
+        .map_err(|e| format!("falha ao listar '{}' na verificação: {e}", origem_dir.display()))?;
+    for entrada in entradas {
+        let entrada = entrada.map_err(|e| {
+            format!(
+                "falha ao ler entrada de '{}' na verificação: {e}",
+                origem_dir.display()
+            )
+        })?;
+        let nome = entrada.file_name();
+        let orig_caminho = entrada.path();
+        let orig_meta = std::fs::symlink_metadata(&orig_caminho)
+            .map_err(|e| format!("falha ao inspecionar '{}': {e}", orig_caminho.display()))?;
+        if eh_reparse_ou_symlink(&orig_meta) {
+            continue;
+        }
+
+        let rel_caminho = rel_dir.join(&nome);
+        if orig_meta.is_dir() {
+            verificar_arquivos_regulares_migrados(
+                &orig_caminho,
+                destino_raiz,
+                &rel_caminho,
+                destinos_divergentes,
+            )?;
+        } else if orig_meta.is_file() {
+            let dest_esperado = destinos_divergentes
+                .get(&rel_caminho)
+                .cloned()
+                .unwrap_or_else(|| destino_raiz.join(&rel_caminho));
+            let dest_meta = std::fs::symlink_metadata(&dest_esperado).map_err(|e| {
+                format!(
+                    "arquivo '{}' ausente ou inacessível no destino '{}' após migração: {e}",
+                    orig_caminho.display(),
+                    dest_esperado.display()
+                )
+            })?;
+            if eh_reparse_ou_symlink(&dest_meta) || !dest_meta.is_file() {
+                return Err(format!(
+                    "destino '{}' não é arquivo regular após migração",
+                    dest_esperado.display()
+                ));
+            }
+            if !arquivos_regulares_iguais(&orig_caminho, &orig_meta, &dest_esperado, &dest_meta)? {
+                return Err(format!(
+                    "divergência de tamanho ou SHA-256 entre '{}' e '{}'",
+                    orig_caminho.display(),
+                    dest_esperado.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Mescla o `trabalho` antigo em `destino_raiz` quando o destino já tem conteúdo: copia apenas o
+/// que falta, preserva arquivos divergentes em `<caminho>.antigo-<n>` e só retorna `Ok` depois de
+/// conferir que todo arquivo regular da origem existe no destino com mesmo tamanho e SHA-256.
+fn mesclar_trabalho_antigo_sem_sobrescrever(
+    origem_raiz: &Path,
+    destino_raiz: &Path,
+) -> Result<(), String> {
+    let mut destinos_divergentes: HashMap<PathBuf, PathBuf> = HashMap::new();
+    mesclar_dir_sem_sobrescrever(
+        origem_raiz,
+        destino_raiz,
+        Path::new(""),
+        &mut destinos_divergentes,
+    )?;
+    verificar_arquivos_regulares_migrados(
+        origem_raiz,
+        destino_raiz,
+        Path::new(""),
+        &destinos_divergentes,
+    )
 }
 
 fn hash8_sha256_texto(texto: &str) -> String {
@@ -518,8 +852,8 @@ mod os_impl {
 
     use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_SUCCESS, HANDLE, HLOCAL,
+        CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -762,26 +1096,136 @@ mod os_impl {
         Ok(unidade_do_sistema().join(format!("HaxysFlow-{hash8}")))
     }
 
+    const WIN32_ERROR_HANDLE_DISK_FULL: u32 = 39;
+
+    fn extrair_unidade(caminho: &Path) -> String {
+        use std::path::Prefix;
+        match caminho.components().next() {
+            Some(Component::Prefix(pref)) => match pref.kind() {
+                Prefix::Disk(letra) | Prefix::VerbatimDisk(letra) => {
+                    format!("{}:\\", (letra as char).to_ascii_uppercase())
+                }
+                _ => {
+                    let s = pref.as_os_str().to_string_lossy();
+                    if s.ends_with('\\') {
+                        s.into_owned()
+                    } else {
+                        format!("{s}\\")
+                    }
+                }
+            },
+            _ => caminho
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| caminho.display().to_string()),
+        }
+    }
+
+    pub(super) fn msg_pasta_outro_usuario(
+        base: &Path,
+        dono_sid: Option<&str>,
+        detalhe: &str,
+    ) -> String {
+        match dono_sid {
+            Some(sid) => format!(
+                "A pasta '{}' pertence a outro usuário ({sid}) e não pode ser usada pelo Haxys Flow. Remova ou renomeie a pasta com um administrador e tente novamente.",
+                base.display()
+            ),
+            None => format!(
+                "Não foi possível acessar a pasta '{}': ela pertence a outro usuário ou está sem permissão de acesso ({detalhe}).",
+                base.display()
+            ),
+        }
+    }
+
+    pub(super) fn msg_sem_permissao_criar_base(base: &Path, detalhe: &str) -> String {
+        let unidade = extrair_unidade(base);
+        format!(
+            "Sem permissão para criar em {unidade} (pasta '{}'). Execute como administrador ou libere permissão de escrita em {unidade} ({detalhe}).",
+            base.display()
+        )
+    }
+
+    pub(super) fn msg_disco_cheio_base(base: &Path, detalhe: &str) -> String {
+        let unidade = extrair_unidade(base);
+        format!(
+            "Disco cheio em {unidade} ao preparar a pasta '{}'. Libere espaço em disco e tente novamente ({detalhe}).",
+            base.display()
+        )
+    }
+
+    pub(super) fn traduzir_erro_win32_criacao_base(
+        base: &Path,
+        codigo_win32: u32,
+        detalhe: &str,
+    ) -> String {
+        if codigo_win32 == ERROR_ACCESS_DENIED.0 {
+            msg_sem_permissao_criar_base(base, detalhe)
+        } else if codigo_win32 == ERROR_DISK_FULL.0 || codigo_win32 == WIN32_ERROR_HANDLE_DISK_FULL
+        {
+            msg_disco_cheio_base(base, detalhe)
+        } else {
+            format!("falha ao criar pasta base '{}': {detalhe}", base.display())
+        }
+    }
+
+    fn traduzir_erro_hresult_criacao_base(base: &Path, code: HRESULT, detalhe: &str) -> String {
+        if code == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) {
+            traduzir_erro_win32_criacao_base(base, ERROR_ACCESS_DENIED.0, detalhe)
+        } else if code == HRESULT::from_win32(ERROR_DISK_FULL.0) {
+            traduzir_erro_win32_criacao_base(base, ERROR_DISK_FULL.0, detalhe)
+        } else if code == HRESULT::from_win32(WIN32_ERROR_HANDLE_DISK_FULL) {
+            traduzir_erro_win32_criacao_base(base, WIN32_ERROR_HANDLE_DISK_FULL, detalhe)
+        } else {
+            format!("falha ao criar pasta base '{}': {detalhe}", base.display())
+        }
+    }
+
+    fn traduzir_erro_io_base(base: &Path, err: &std::io::Error, existente: bool) -> String {
+        let detalhe = err.to_string();
+        if let Some(codigo) = err.raw_os_error().map(|c| c as u32) {
+            if codigo == ERROR_DISK_FULL.0 || codigo == WIN32_ERROR_HANDLE_DISK_FULL {
+                return msg_disco_cheio_base(base, &detalhe);
+            }
+            if codigo == ERROR_ACCESS_DENIED.0 {
+                return if existente {
+                    msg_pasta_outro_usuario(base, None, &detalhe)
+                } else {
+                    msg_sem_permissao_criar_base(base, &detalhe)
+                };
+            }
+        }
+        if err.kind() == ErrorKind::PermissionDenied {
+            return if existente {
+                msg_pasta_outro_usuario(base, None, &detalhe)
+            } else {
+                msg_sem_permissao_criar_base(base, &detalhe)
+            };
+        }
+        if existente {
+            format!("falha ao abrir pasta base '{}': {detalhe}", base.display())
+        } else {
+            format!(
+                "falha ao preparar pasta base '{}': {detalhe}",
+                base.display()
+            )
+        }
+    }
+
     pub fn preparar_base_segura(base: &Path) -> Result<(), String> {
         match std::fs::symlink_metadata(base) {
             Ok(_) => validar_base_existente(base),
             Err(e) if e.kind() == ErrorKind::NotFound => criar_base_protegida(base),
-            Err(e) => Err(format!(
-                "falha ao inspecionar pasta base '{}': {e}",
-                base.display()
-            )),
+            Err(e) => Err(traduzir_erro_io_base(base, &e, false)),
         }
     }
 
     fn criar_base_protegida(base: &Path) -> Result<(), String> {
         if let Some(pai) = base.parent() {
             if !pai.as_os_str().is_empty() {
-                std::fs::create_dir_all(pai).map_err(|e| {
-                    format!(
-                        "falha ao preparar pasta pai de '{}': {e}",
-                        base.display()
-                    )
-                })?;
+                std::fs::create_dir_all(pai)
+                    .map_err(|e| traduzir_erro_io_base(base, &e, false))?;
             }
         }
 
@@ -816,9 +1260,10 @@ mod os_impl {
             Ok(()) => {}
             Err(e) if e.code() == ja_existe => return validar_base_existente(base),
             Err(e) => {
-                return Err(format!(
-                    "falha ao criar pasta base '{}': {e}",
-                    base.display()
+                return Err(traduzir_erro_hresult_criacao_base(
+                    base,
+                    e.code(),
+                    &e.to_string(),
                 ));
             }
         }
@@ -873,10 +1318,10 @@ mod os_impl {
             )
         };
         if err_sec != ERROR_SUCCESS {
-            return Err(format!(
-                "SetNamedSecurityInfoW falhou para '{}': {:?}",
-                base.display(),
-                err_sec
+            return Err(traduzir_erro_win32_criacao_base(
+                base,
+                err_sec.0,
+                &format!("SetNamedSecurityInfoW: {err_sec:?}"),
             ));
         }
 
@@ -894,13 +1339,13 @@ mod os_impl {
                 FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_HIDDEN.0),
             )
         }
-        .map_err(|e| format!("falha ao marcar '{}' como oculta: {e}", base.display()))?;
+        .map_err(|e| traduzir_erro_hresult_criacao_base(base, e.code(), &e.to_string()))?;
 
         Ok(())
     }
 
     fn validar_base_existente(base: &Path) -> Result<(), String> {
-        let _guarda = abrir_diretorio_guarda(base)?;
+        let _guarda = abrir_diretorio_guarda_base(base)?;
         let base_w = caminho_para_utf16_nulo(base)?;
 
         let mut owner_sid = PSID::default();
@@ -918,6 +1363,13 @@ mod os_impl {
                 &mut sd,
             )
         };
+        if err == ERROR_ACCESS_DENIED {
+            return Err(msg_pasta_outro_usuario(
+                base,
+                None,
+                &format!("GetNamedSecurityInfoW: {err:?}"),
+            ));
+        }
         if err != ERROR_SUCCESS {
             return Err(format!(
                 "GetNamedSecurityInfoW falhou para '{}': {:?}",
@@ -994,10 +1446,7 @@ mod os_impl {
         let dono_admin = eh_admin && unsafe { EqualSid(owner_sid, admins_sid) }.is_ok();
         if !dono_usuario && !dono_admin {
             let dono_texto = sid_para_texto(owner_sid).unwrap_or_else(|_| "<desconhecido>".into());
-            return Err(format!(
-                "pasta base '{}' pertence a outro dono ({dono_texto})",
-                base.display()
-            ));
+            return Err(msg_pasta_outro_usuario(base, Some(&dono_texto), ""));
         }
 
         if (control & SE_DACL_PROTECTED.0) == 0 {
@@ -1069,6 +1518,16 @@ mod os_impl {
         Ok(())
     }
 
+    fn abrir_diretorio_guarda_base(caminho: &Path) -> Result<File, String> {
+        let dir = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(caminho)
+            .map_err(|e| traduzir_erro_io_base(caminho, &e, true))?;
+        validar_handle_diretorio_guarda(caminho, dir)
+    }
+
     pub fn abrir_diretorio_guarda(caminho: &Path) -> Result<File, String> {
         let dir = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
@@ -1076,6 +1535,10 @@ mod os_impl {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(caminho)
             .map_err(|e| format!("falha ao abrir diretório '{}': {e}", caminho.display()))?;
+        validar_handle_diretorio_guarda(caminho, dir)
+    }
+
+    fn validar_handle_diretorio_guarda(caminho: &Path, dir: File) -> Result<File, String> {
 
         let meta = dir
             .metadata()
@@ -2474,7 +2937,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(fora.join("nao_apagar.txt")).unwrap(), b"seguro");
 
-        // Quando novo trabalho já tem conteúdo, não sobrescreve nem move, mas apaga antigas.
+        // Quando novo trabalho já tem conteúdo, move apenas o que falta sem sobrescrever e apaga antigas.
         std::fs::create_dir_all(pastas.dados.join("trabalho")).unwrap();
         std::fs::write(pastas.dados.join("trabalho").join("antigo.txt"), b"velho").unwrap();
         std::fs::create_dir_all(pastas.dados.join("claude")).unwrap();
@@ -2483,9 +2946,154 @@ mod tests {
 
         assert!(!pastas.dados.join("trabalho").exists());
         assert!(!pastas.dados.join("claude").exists());
-        assert!(!pastas.trabalho.join("antigo.txt").exists());
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("antigo.txt")).unwrap(),
+            b"velho",
+            "arquivo que faltava no destino deveria ser movido"
+        );
         assert!(pastas.trabalho.join("cliente_a").join("nota.md").is_file());
         assert!(pastas.dados.join("pareamento.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrar_antiga_retoma_copia_interrompida_sem_perda_e_remove_antigo() {
+        let base = nova_pasta_teste("migrar_retoma");
+        let pastas = Pastas::de_base(base.join("motor"));
+        pastas.criar_todas().unwrap();
+
+        let fora = base.join("fora_link");
+        std::fs::create_dir_all(&fora).unwrap();
+        std::fs::write(fora.join("intacto.txt"), b"seguro").unwrap();
+
+        // Simula destino já populado por uma cópia interrompida anterior.
+        std::fs::create_dir_all(pastas.trabalho.join("parcial")).unwrap();
+        std::fs::write(pastas.trabalho.join("parcial").join("ja_copiado.txt"), b"igual").unwrap();
+        std::fs::write(pastas.trabalho.join("raiz.txt"), b"mesmo").unwrap();
+
+        // Trabalho antigo ainda tem os já copiados + os que faltaram.
+        let trab_antigo = pastas.dados.join("trabalho");
+        std::fs::create_dir_all(trab_antigo.join("parcial")).unwrap();
+        std::fs::create_dir_all(trab_antigo.join("nova_sub")).unwrap();
+        std::fs::write(trab_antigo.join("parcial").join("ja_copiado.txt"), b"igual").unwrap();
+        std::fs::write(trab_antigo.join("raiz.txt"), b"mesmo").unwrap();
+        std::fs::write(trab_antigo.join("parcial").join("faltando.txt"), b"recuperado").unwrap();
+        std::fs::write(trab_antigo.join("nova_sub").join("extra.bin"), b"\x00\x01\x02").unwrap();
+        #[cfg(windows)]
+        criar_junction_windows(&trab_antigo.join("atalho_fora"), &fora);
+
+        pastas.migrar_antiga();
+
+        assert!(
+            !trab_antigo.exists(),
+            "trabalho antigo deve ser removido após conferir que todo arquivo regular está no destino"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("parcial").join("ja_copiado.txt")).unwrap(),
+            b"igual"
+        );
+        assert!(!pastas.trabalho.join("parcial").join("ja_copiado.txt.antigo-1").exists());
+        assert_eq!(std::fs::read(pastas.trabalho.join("raiz.txt")).unwrap(), b"mesmo");
+        assert!(!pastas.trabalho.join("raiz.txt.antigo-1").exists());
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("parcial").join("faltando.txt")).unwrap(),
+            b"recuperado"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("nova_sub").join("extra.bin")).unwrap(),
+            b"\x00\x01\x02"
+        );
+        assert!(!pastas.trabalho.join("atalho_fora").exists());
+        assert_eq!(std::fs::read(fora.join("intacto.txt")).unwrap(), b"seguro");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrar_antiga_preserva_arquivo_divergente_em_antigo_n_sem_sobrescrever() {
+        let base = nova_pasta_teste("migrar_divergente");
+        let pastas = Pastas::de_base(base.join("motor"));
+        pastas.criar_todas().unwrap();
+
+        std::fs::create_dir_all(pastas.trabalho.join("sub")).unwrap();
+        std::fs::write(pastas.trabalho.join("sub").join("nota.md"), b"versao_nova").unwrap();
+        std::fs::write(pastas.trabalho.join("conflito.txt"), b"destino_atual").unwrap();
+        std::fs::write(pastas.trabalho.join("conflito.txt.antigo-1"), b"previo").unwrap();
+
+        let trab_antigo = pastas.dados.join("trabalho");
+        std::fs::create_dir_all(trab_antigo.join("sub")).unwrap();
+        std::fs::write(trab_antigo.join("sub").join("nota.md"), b"versao_antiga").unwrap();
+        std::fs::write(trab_antigo.join("conflito.txt"), b"antigo_v2").unwrap();
+        std::fs::write(trab_antigo.join("faltante.txt"), b"so_no_antigo").unwrap();
+
+        pastas.migrar_antiga();
+
+        assert!(
+            !trab_antigo.exists(),
+            "trabalho antigo deve ser removido depois de preservar divergentes"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("sub").join("nota.md")).unwrap(),
+            b"versao_nova",
+            "arquivo existente no destino não pode ser sobrescrito"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("sub").join("nota.md.antigo-1")).unwrap(),
+            b"versao_antiga"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("conflito.txt")).unwrap(),
+            b"destino_atual"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("conflito.txt.antigo-1")).unwrap(),
+            b"previo"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("conflito.txt.antigo-2")).unwrap(),
+            b"antigo_v2"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("faltante.txt")).unwrap(),
+            b"so_no_antigo"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrar_antiga_mantem_trabalho_antigo_quando_ha_erro() {
+        let base = nova_pasta_teste("migrar_erro_mantem");
+        let pastas = Pastas::de_base(base.join("motor"));
+        pastas.criar_todas().unwrap();
+
+        // No destino, "sub" é um arquivo regular, impedindo mesclar o diretório "sub/" do antigo.
+        std::fs::write(pastas.trabalho.join("sub"), b"arquivo_no_destino").unwrap();
+
+        let trab_antigo = pastas.dados.join("trabalho");
+        std::fs::create_dir_all(trab_antigo.join("sub")).unwrap();
+        std::fs::write(trab_antigo.join("sub").join("importante.txt"), b"nao_perder").unwrap();
+        std::fs::write(trab_antigo.join("outro.txt"), b"outro").unwrap();
+
+        pastas.migrar_antiga();
+
+        assert!(
+            trab_antigo.exists(),
+            "qualquer erro na migração deve manter trabalho antigo"
+        );
+        assert_eq!(
+            std::fs::read(trab_antigo.join("sub").join("importante.txt")).unwrap(),
+            b"nao_perder"
+        );
+        assert_eq!(
+            std::fs::read(trab_antigo.join("outro.txt")).unwrap(),
+            b"outro"
+        );
+        assert_eq!(
+            std::fs::read(pastas.trabalho.join("sub")).unwrap(),
+            b"arquivo_no_destino"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2778,19 +3386,20 @@ mod tests {
             ConvertStringSidToSidW(w!("S-1-5-32-544"), &mut sid_admins).unwrap();
             ConvertStringSidToSidW(w!("S-1-5-18"), &mut sid_system).unwrap();
         }
+        let err_outro = os_impl::validar_seguranca_descritor(
+            &base_ace_estranha,
+            sid_outro,
+            SE_DACL_PROTECTED.0,
+            dacl,
+            owner_sid,
+            sid_admins,
+            sid_system,
+            true,
+        )
+        .expect_err("dono estranho deve ser recusado");
         assert!(
-            os_impl::validar_seguranca_descritor(
-                &base_ace_estranha,
-                sid_outro,
-                SE_DACL_PROTECTED.0,
-                dacl,
-                owner_sid,
-                sid_admins,
-                sid_system,
-                true,
-            )
-            .is_err(),
-            "dono estranho deve ser recusado"
+            err_outro.contains("outro usuário"),
+            "erro de dono estranho deve informar que é pasta de outro usuário, veio: {err_outro}"
         );
         assert!(
             os_impl::validar_seguranca_descritor(
@@ -2967,5 +3576,58 @@ mod tests {
 
         drop(cwd);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preparar_base_mensagens_para_pessoa_outro_usuario_permissao_e_disco_cheio() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DISK_FULL};
+
+        let caminho_c = Path::new(r"C:\HaxysFlow-12345678");
+        let caminho_d = Path::new(r"D:\HaxysFlow-12345678");
+
+        let msg_dono =
+            os_impl::msg_pasta_outro_usuario(caminho_c, Some("S-1-5-21-1-2-3-1001"), "");
+        assert!(
+            msg_dono.contains("outro usuário") && msg_dono.contains("HaxysFlow-12345678"),
+            "mensagem de pasta de outro usuário inesperada: {msg_dono}"
+        );
+
+        let msg_negado_existente =
+            os_impl::msg_pasta_outro_usuario(caminho_c, None, "Acesso negado");
+        assert!(
+            msg_negado_existente.contains("outro usuário"),
+            "mensagem de acesso negado a pasta existente inesperada: {msg_negado_existente}"
+        );
+
+        let msg_perm_c = os_impl::traduzir_erro_win32_criacao_base(
+            caminho_c,
+            ERROR_ACCESS_DENIED.0,
+            "Access is denied",
+        );
+        assert!(
+            msg_perm_c.contains("Sem permissão para criar em C:\\"),
+            "mensagem sem permissão em C:\\ inesperada: {msg_perm_c}"
+        );
+
+        let msg_perm_d = os_impl::traduzir_erro_win32_criacao_base(
+            caminho_d,
+            ERROR_ACCESS_DENIED.0,
+            "Access is denied",
+        );
+        assert!(
+            msg_perm_d.contains("Sem permissão para criar em D:\\"),
+            "mensagem sem permissão em D:\\ inesperada: {msg_perm_d}"
+        );
+
+        let msg_disco = os_impl::traduzir_erro_win32_criacao_base(
+            caminho_c,
+            ERROR_DISK_FULL.0,
+            "There is not enough space on the disk",
+        );
+        assert!(
+            msg_disco.contains("Disco cheio") && msg_disco.contains("C:\\"),
+            "mensagem de disco cheio inesperada: {msg_disco}"
+        );
     }
 }
