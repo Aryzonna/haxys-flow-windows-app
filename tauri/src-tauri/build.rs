@@ -22,8 +22,23 @@ fn main() {
     // instalador parecendo correto.
     println!("cargo:rerun-if-env-changed=HAXYS_EDICAO");
 
+    // O manifesto (controles visuais v6) vai pelo linker, e não pelo recurso do tauri-build, porque
+    // o recurso não chega ao executável de TESTE: sem ele o Windows nem abre os testes
+    // (STATUS_ENTRYPOINT_NOT_FOUND, falta TaskDialogIndirect). O conteúdo é o mesmo do tauri-build.
+    let alvo_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let mut windows = tauri_build::WindowsAttributes::new();
+    if alvo_msvc {
+        let manifesto = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("recursos")
+            .join("app.manifest");
+        println!("cargo:rerun-if-changed={}", manifesto.display());
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifesto.display());
+        windows = tauri_build::WindowsAttributes::new_without_app_manifest();
+    }
+
     tauri_build::try_build(
-        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+        tauri_build::Attributes::new().windows_attributes(windows).app_manifest(tauri_build::AppManifest::new().commands(&[
             // Janela e abas — usados pela barra de título (webview local `chrome`).
             "janela_minimizar",
             "janela_fechar",

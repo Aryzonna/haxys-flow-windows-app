@@ -271,6 +271,22 @@ fn eh_reparse_ou_symlink(meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Link ou junction que aponta para PASTA. No Windows `is_dir()` é falso para links, e apagá-los
+/// como arquivo dá "Acesso negado": vale o atributo de diretório do próprio link.
+fn eh_atalho_de_pasta(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+        (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 fn remover_sem_seguir_links(caminho: &Path) -> Result<(), String> {
     let meta = match std::fs::symlink_metadata(caminho) {
         Ok(m) => m,
@@ -284,7 +300,7 @@ fn remover_sem_seguir_links(caminho: &Path) -> Result<(), String> {
     };
 
     if eh_reparse_ou_symlink(&meta) {
-        let res = if meta.is_dir() {
+        let res = if eh_atalho_de_pasta(&meta) {
             std::fs::remove_dir(caminho)
         } else {
             std::fs::remove_file(caminho)

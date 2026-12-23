@@ -2049,7 +2049,8 @@ mod tests {
             let saida_path = cwd.join("gravado.txt");
             let saida_str = saida_path.to_string_lossy().into_owned();
 
-            let cmd_ok = format!(r#"type "{entrada_str}" & echo GRAVADO_OK>"{saida_str}""#);
+            // Sem aspas: o cmd.exe não entende o \" da regra do MSVCRT, e estes caminhos não têm espaço.
+            let cmd_ok = format!("type {entrada_str} & echo GRAVADO_OK>{saida_str}");
             let (codigo, stdout, stderr) =
                 executar_em_vaga(&vaga, &proc_pastas, &cwd, &cmd_exe, &["/d", "/c", &cmd_ok], &[])
                     .await;
@@ -2059,7 +2060,7 @@ mod tests {
             assert!(gravado.contains("GRAVADO_OK"), "gravado: {gravado:?}");
 
             let fora_str = arquivo_fora.to_string_lossy().into_owned();
-            let cmd_fora = format!(r#"type "{fora_str}""#);
+            let cmd_fora = format!("type {fora_str}");
             let (codigo_fora, stdout_fora, stderr_fora) = executar_em_vaga(
                 &vaga,
                 &proc_pastas,
