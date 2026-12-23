@@ -5,6 +5,7 @@
 
 pub mod claude;
 pub mod cofre;
+pub mod isolamento;
 pub mod pastas;
 pub mod politica;
 pub mod processos;
@@ -51,6 +52,7 @@ struct ControleDoLaco {
 struct MotorInterno {
     app: AppHandle<Wry>,
     pastas: Pastas,
+    isolamento: Arc<Result<isolamento::Isolamento, String>>,
     estado: RwLock<EstadoDoMotorNoApp>,
     claude_download: claude::CoordenadorDeDownload,
     laco: AsyncMutex<Option<ControleDoLaco>>,
@@ -64,10 +66,24 @@ pub struct Motor {
 }
 
 impl Motor {
-    /// Inicializa pastas e carrega o estado inicial de pareamento sem abrir o túnel ainda.
+    /// Inicializa pastas, prepara o perfil AppContainer e carrega o estado inicial de pareamento sem abrir o túnel ainda.
     pub fn iniciar(app: AppHandle<Wry>) -> Result<Self, String> {
         let pastas = Pastas::do_app(&app)?;
         pastas.criar_todas()?;
+
+        let resultado_isolamento = isolamento::preparar(&pastas);
+        match &resultado_isolamento {
+            Ok(iso) => {
+                crate::log_info!(
+                    "motor: isolamento AppContainer preparado (SID {})",
+                    iso.sid_texto()
+                );
+            }
+            Err(e) => {
+                crate::log_warn!("motor: falha ao preparar isolamento AppContainer: {e}");
+            }
+        }
+        let isolamento = Arc::new(resultado_isolamento);
 
         let pareamento = cofre::ler_pareamento(&pastas.base);
         let tem_token = pareamento.is_some() && cofre::ler_token().is_some();
@@ -92,6 +108,7 @@ impl Motor {
             interno: Arc::new(MotorInterno {
                 app,
                 pastas,
+                isolamento,
                 estado: RwLock::new(estado),
                 claude_download: claude::CoordenadorDeDownload::default(),
                 laco: AsyncMutex::new(None),
@@ -106,6 +123,10 @@ impl Motor {
 
     pub fn pastas(&self) -> &Pastas {
         &self.interno.pastas
+    }
+
+    pub fn isolamento(&self) -> &Arc<Result<isolamento::Isolamento, String>> {
+        &self.interno.isolamento
     }
 
     pub async fn estado(&self) -> EstadoDoMotorNoApp {
