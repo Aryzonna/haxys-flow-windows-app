@@ -12,6 +12,46 @@ internal class StartupHook {
   [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] static extern int RegOpenKeyExW(IntPtr h, string s, uint o, uint a, out IntPtr k);
   [DllImport("advapi32.dll")] static extern int RegOverridePredefKey(IntPtr h, IntPtr k);
 
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string n);
+  [DllImport("kernel32.dll", CharSet=CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr m, string n);
+  [DllImport("kernel32.dll")] static extern int VirtualProtect(IntPtr p, IntPtr n, uint novo, out uint velho);
+
+  static unsafe delegate* unmanaged<char*, int, uint*, int> atributosReais;
+
+  // Raiz de disco ("C:\" ou "\\?\C:\") com acesso negado: responde "e uma pasta", sem data nem tamanho. O resto passa direto.
+  [UnmanagedCallersOnly]
+  static unsafe int Atributos(char* c, int nivel, uint* d) {
+    int r = atributosReais(c, nivel, d);
+    if (r != 0) return r;
+    int e = Marshal.GetLastSystemError();
+    if (e == 5 && nivel == 0 && c != null && d != null) {
+      char* p = c;
+      if (p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') p += 4;
+      if (char.IsAsciiLetter(p[0]) && p[1] == ':' && p[2] == '\\' && p[3] == '\0') {
+        d[0] = 0x10; // FILE_ATTRIBUTE_DIRECTORY
+        for (int i = 1; i < 9; i++) d[i] = 0;
+        return 1;
+      }
+    }
+    Marshal.SetLastSystemError(e);
+    return 0;
+  }
+
+  // kernel32!GetFileAttributesExW e so "jmp [slot]" para a kernelbase: troca o slot, neste processo apenas.
+  static unsafe void TolerarRaizNegada() {
+    byte* f = (byte*)GetProcAddress(GetModuleHandleW("kernel32.dll"), "GetFileAttributesExW");
+    if (f == null) throw new Exception("funcao ausente");
+    if (f[0] == 0x48) f++;
+    if (f[0] != 0xFF || f[1] != 0x25) throw new Exception("formato inesperado");
+    IntPtr* slot = (IntPtr*)(f + 6 + *(int*)(f + 2));
+    atributosReais = (delegate* unmanaged<char*, int, uint*, int>)*slot;
+    delegate* unmanaged<char*, int, uint*, int> novo = &Atributos;
+    uint velho;
+    if (VirtualProtect((IntPtr)slot, (IntPtr)8, 4, out velho) == 0) throw new Exception("VirtualProtect");
+    *slot = (IntPtr)novo;
+    VirtualProtect((IntPtr)slot, (IntPtr)8, velho, out velho);
+  }
+
   public static void Initialize() {
     // 1. HKCU deste processo = colmeia privada vazia na pasta de config (senao SecurityException na leitura de politica).
     //    Reserva: chave neutra de HKLM, so leitura.
@@ -38,5 +78,15 @@ internal class StartupHook {
       bool ignorado = lazy.Value;
       typeof(Lazy<bool>).GetField("_value", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(lazy, false);
     } catch (Exception x) { Console.Error.WriteLine("gancho mta: " + x.Message); }
+
+    // 6. Remove-Item, Move-Item e Rename-Item leem os atributos de cada pasta do caminho ate a raiz, e "C:\" e negado.
+    try { TolerarRaizNegada(); } catch (Exception x) { Console.Error.WriteLine("gancho raiz: " + x.Message); }
+
+    // 7. O AppContainer nao alcanca o servico que consulta revogacao, e o curl.exe desiste (35). Como os navegadores: tolera
+    //    a consulta fora do ar; certificado vencido ou falso continua recusado.
+    try {
+      string rc = Path.Combine(Environment.GetEnvironmentVariable("USERPROFILE") ?? ".", ".curlrc");
+      if (!File.Exists(rc)) File.WriteAllText(rc, "ssl-revoke-best-effort\n");
+    } catch (Exception x) { Console.Error.WriteLine("gancho curl: " + x.Message); }
   }
 }

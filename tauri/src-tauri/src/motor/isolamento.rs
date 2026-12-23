@@ -2772,6 +2772,89 @@ mod tests {
             vaga.encerrar().unwrap();
         }
 
+        fn copiar_arvore(de: &Path, para: &Path) {
+            std::fs::create_dir_all(para).unwrap();
+            for item in std::fs::read_dir(de).unwrap().flatten() {
+                let alvo = para.join(item.file_name());
+                if item.file_type().unwrap().is_dir() {
+                    copiar_arvore(&item.path(), &alvo);
+                } else {
+                    std::fs::copy(item.path(), &alvo).unwrap();
+                }
+            }
+        }
+
+        /// O PowerShell de verdade, com o `gancho.dll` deste código, dentro do isolamento.
+        /// Rodar a cada troca do gancho ou da versão: `cargo test -- --ignored powershell_isolado`.
+        #[tokio::test]
+        #[ignore = "precisa do PowerShell já baixado pelo app e de internet"]
+        async fn powershell_isolado_apaga_move_renomeia_e_acessa_https() {
+            use crate::motor::terminal;
+
+            // Base direto em `C:\`, como na instalação: o PowerShell olha cada pasta do caminho.
+            let mut cenario = CenarioTeste::novo("pwsh");
+            std::fs::remove_dir_all(&cenario.raiz).unwrap();
+            cenario.pastas = Pastas::de_base(cenario.raiz.clone());
+            cenario.pastas.criar_todas().unwrap();
+            let destino = terminal::caminho_do_pwsh(&cenario.pastas);
+            let destino = destino.parent().unwrap();
+            let versao = destino.file_name().unwrap();
+            let origem = std::fs::read_dir(r"C:\")
+                .unwrap()
+                .flatten()
+                .filter(|p| {
+                    let nome = p.file_name().to_string_lossy().into_owned();
+                    nome.starts_with("HaxysFlow-") && !nome.starts_with("HaxysFlow-teste-")
+                })
+                .map(|p| p.path().join("terminal").join(versao))
+                .find(|p| p.join("pwsh.exe").is_file())
+                .expect("abra o app uma vez para ele baixar o PowerShell");
+            copiar_arvore(&origem, destino);
+            let gancho = terminal::caminho_do_gancho(&cenario.pastas);
+            std::fs::write(&gancho, include_bytes!("../../recursos/gancho/gancho.dll")).unwrap();
+
+            let iso = cenario.preparar();
+            let mut vaga = iso.reservar().unwrap();
+            let proc_pastas = cenario.pastas.para_processo("proc_pwsh").unwrap();
+            proc_pastas.criar().unwrap();
+            let cwd = cenario.pastas.trabalho.join("pwsh_cwd");
+            std::fs::create_dir_all(&cwd).unwrap();
+            vaga.conceder(&proc_pastas, &cwd).unwrap();
+
+            let script = r#"$ErrorActionPreference = 'Stop'
+'a' > a.txt; 'b' > b.txt; 'c' > c.txt; $null = New-Item -ItemType Directory d, e/f
+Remove-Item a.txt; Move-Item b.txt d/b.txt; Rename-Item c.txt c2.txt; Remove-Item e -Recurse -Force; Move-Item d d2
+'ARQUIVOS=' + ((Get-ChildItem -Recurse -Name | Sort-Object) -join ',')
+try { $null = Get-ChildItem C:\; 'RAIZ=LEU' } catch { 'RAIZ=NEGADA' }
+'HTTPS=' + (curl.exe -sS -o NUL -w '%{http_code}' https://www.google.com)
+$ErrorActionPreference = 'Continue'
+'VENCIDO=' + (curl.exe -s -o NUL -w '%{http_code}' https://expired.badssl.com)
+exit 0"#;
+            let config = proc_pastas.config.to_string_lossy().into_owned();
+            let (codigo, saida, erro) = executar_em_vaga(
+                &vaga,
+                &proc_pastas,
+                &cwd,
+                &destino.join("pwsh.exe"),
+                &["-NoProfile", "-NonInteractive", "-Command", script],
+                &[
+                    ("DOTNET_STARTUP_HOOKS", &gancho.to_string_lossy()),
+                    ("CLAUDE_CONFIG_DIR", &config),
+                    ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+                ],
+            )
+            .await;
+            vaga.encerrar().unwrap();
+
+            let tudo = format!("saida={saida:?} erro={erro:?}");
+            assert_eq!(codigo, Some(0), "{tudo}");
+            assert_eq!(erro.trim(), "", "{tudo}");
+            assert!(saida.contains(r"ARQUIVOS=c2.txt,d2,d2\b.txt"), "{tudo}");
+            assert!(saida.contains("RAIZ=NEGADA"), "{tudo}");
+            assert!(saida.contains("HTTPS=200"), "{tudo}");
+            assert!(saida.contains("VENCIDO=000"), "{tudo}");
+        }
+
         #[tokio::test]
         async fn dois_containers_isolam_config_cwd_e_processo() {
             let cenario = CenarioTeste::novo("dois");

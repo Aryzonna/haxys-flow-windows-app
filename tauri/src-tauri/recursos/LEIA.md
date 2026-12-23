@@ -9,3 +9,8 @@
 - As pastas precisam de ACL para o SID do container **e** para o SID da sessão de logon.
 - `medidas/isolamento.ps1` é o lançador usado nas medições; não vai para o app.
 - Trocar a versão do PowerShell exige repetir a medição: o gancho mexe num campo interno dele.
+- `Remove-Item`, `Move-Item` e `Rename-Item` leem os atributos de `C:\`, negados ao container, e falhavam sempre.
+  O gancho responde "é uma pasta" só para a raiz do disco; listar `C:\` continua negado.
+- O `curl.exe` desistia (35) por não alcançar a consulta de revogação. O gancho grava `.curlrc` com
+  `ssl-revoke-best-effort`: vencido ou falso é recusado, mas um certificado **revogado** passa.
+- Mexeu no gancho ou no PowerShell: `cargo test --lib -- --ignored powershell_isolado`.
