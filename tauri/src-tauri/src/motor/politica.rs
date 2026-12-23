@@ -26,7 +26,7 @@ const VARIAVEIS_SISTEMA: [&str; 8] = [
     "OS",
 ];
 
-const CHAVES_RESERVADAS_UPPER: [&str; 20] = [
+const CHAVES_RESERVADAS_UPPER: [&str; 21] = [
     "SYSTEMROOT",
     "WINDIR",
     "SYSTEMDRIVE",
@@ -45,6 +45,7 @@ const CHAVES_RESERVADAS_UPPER: [&str; 20] = [
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_GIT_BASH_PATH",
     "CLAUDE_CODE_USE_POWERSHELL_TOOL",
+    "CLAUDE_CODE_DISABLE_WINDOWS_SHELL_LAUNCHER",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "DISABLE_AUTOUPDATER",
 ];
@@ -376,6 +377,9 @@ pub fn montar_env(
         config_dir.to_string_lossy().into_owned(),
     );
     env.insert("CLAUDE_CODE_USE_POWERSHELL_TOOL".into(), "1".into());
+    // O lançador de shell do Claude no Windows esbarra no AppContainer e devolve
+    // "Exit code 5" em todo comando, mesmo o que deu certo (medido em 23/12/2026).
+    env.insert("CLAUDE_CODE_DISABLE_WINDOWS_SHELL_LAUNCHER".into(), "1".into());
     env.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into());
     env.insert("DISABLE_AUTOUPDATER".into(), "1".into());
 
@@ -560,6 +564,7 @@ mod tests {
         env_abrir.insert("CLAUDE_CONFIG_DIR".into(), r"C:\outro".into());
         env_abrir.insert("CLAUDE_CODE_GIT_BASH_PATH".into(), r"C:\evil\bash.exe".into());
         env_abrir.insert("CLAUDE_CODE_USE_POWERSHELL_TOOL".into(), "0".into());
+        env_abrir.insert("CLAUDE_CODE_DISABLE_WINDOWS_SHELL_LAUNCHER".into(), "0".into());
         env_abrir.insert("DISABLE_AUTOUPDATER".into(), "0".into());
         env_abrir.insert("CLAUDE_CODE_SSE_PORT".into(), "1234".into());
         env_abrir.insert("CLAUDE_AGENT_SDK_VERSION".into(), "1.0".into());
@@ -601,6 +606,10 @@ mod tests {
         assert!(!env.contains_key("CLAUDE_CODE_GIT_BASH_PATH"));
         assert_eq!(
             env.get("CLAUDE_CODE_USE_POWERSHELL_TOOL").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("CLAUDE_CODE_DISABLE_WINDOWS_SHELL_LAUNCHER").map(String::as_str),
             Some("1")
         );
         assert_eq!(
