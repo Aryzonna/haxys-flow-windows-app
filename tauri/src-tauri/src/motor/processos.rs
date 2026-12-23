@@ -1149,7 +1149,7 @@ struct ContextoAbertura {
     cwd_abs: PathBuf,
     config_abs: PathBuf,
     args_finais: Vec<String>,
-    env_final: BTreeMap<String, String>,
+    env_final: HashMap<String, String>,
 }
 
 fn preparar_contexto_abertura(
@@ -1835,8 +1835,7 @@ fn ler_cwd_sincrono(
     }
 
     let mut conteudo = Vec::with_capacity(bytes as usize);
-    arquivo
-        .by_ref()
+    Read::by_ref(&mut arquivo)
         .take(bytes.saturating_add(1))
         .read_to_end(&mut conteudo)
         .map_err(|e| format!("falha ao ler '{caminho}': {e}"))?;

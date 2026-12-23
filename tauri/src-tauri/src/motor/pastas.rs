@@ -199,10 +199,13 @@ mod os_impl {
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     /// `winnt.h`: acesso mínimo para consultar atributos e metadados do handle.
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    /// `winnt.h`: listar o diretório. Com apenas `FILE_READ_ATTRIBUTES` o NTFS não confronta o
+    /// compartilhamento do handle com um `DELETE`/renomeação; este acesso faz a guarda valer.
+    const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
 
     pub fn abrir_diretorio_guarda(caminho: &Path) -> Result<File, String> {
         let dir = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(caminho)
