@@ -7,13 +7,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, watch, Mutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
+
+#[path = "sids_do_agente.rs"]
+mod sids_do_agente;
+#[path = "firewall.rs"]
+mod firewall;
 
 use super::claude;
 use super::isolamento::{Isolamento, ProcessoIsolado, Vaga};
@@ -40,13 +46,15 @@ const MAX_LISTAGENS_POR_PROCESSO: usize = 4;
 const TETO_LINHA_STDOUT_BYTES: usize = 15 * 1024 * 1024;
 const TETO_LINHA_STDERR_BYTES: usize = 64 * 1024;
 const TETO_ARQUIVO_PROCESSO_BYTES: u64 = 256 * 1024 * 1024;
+const TETO_ARQUIVO_GLOBAL_BYTES: u64 = 512 * 1024 * 1024;
 const TETO_PLUGIN_HASH_BYTES: u64 = 64 * 1024 * 1024;
+const TETO_PLUGINS_DISCO_BYTES: u64 = 1024 * 1024 * 1024;
+const TETO_STDIN_PROCESSO_BYTES: usize = 64 * 1024 * 1024;
+/// Orçamento global de bytes em trânsito no canal de saída para o túnel (64 MiB).
+pub const ORCAMENTO_SAIDA_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PLUGINS_EM_MONTAGEM: usize = 20;
 const MAX_LEN_PROCESSO_ID: usize = 64;
 const LIMITE_HISTORICO_ENCERRADOS: usize = 128;
-
-const REGRA_FIREWALL_AGENTE: &str = "Haxys Flow - agente isolado";
-const TTL_CACHE_FIREWALL: Duration = Duration::from_secs(10 * 60);
 
 enum ItemDeStdin {
     Dados(String),
@@ -112,8 +120,89 @@ impl EstadoTransferenciasProcesso {
     }
 }
 
+struct CanalStdin {
+    tx: mpsc::UnboundedSender<ItemDeStdin>,
+    bytes_na_fila: Arc<AtomicUsize>,
+    limite_bytes: usize,
+    estourado: AtomicBool,
+}
+
+impl CanalStdin {
+    fn novo(
+        limite_bytes: usize,
+    ) -> (
+        Arc<Self>,
+        mpsc::UnboundedReceiver<ItemDeStdin>,
+        Arc<AtomicUsize>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let bytes_na_fila = Arc::new(AtomicUsize::new(0));
+        let canal = Arc::new(Self {
+            tx,
+            bytes_na_fila: Arc::clone(&bytes_na_fila),
+            limite_bytes,
+            estourado: AtomicBool::new(false),
+        });
+        (canal, rx, bytes_na_fila)
+    }
+
+    fn enviar_item(
+        &self,
+        item: ItemDeStdin,
+        morte_tx: &mpsc::UnboundedSender<ComandoMorte>,
+        processo_id: &str,
+    ) -> bool {
+        match item {
+            ItemDeStdin::Dados(dados) => {
+                if self.estourado.load(Ordering::Acquire) {
+                    return false;
+                }
+                let len = dados.len();
+                let reservado = self.bytes_na_fila.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |atual| {
+                        let novo = atual.checked_add(len)?;
+                        if novo > self.limite_bytes {
+                            None
+                        } else {
+                            Some(novo)
+                        }
+                    },
+                );
+                if reservado.is_err() {
+                    if !self.estourado.swap(true, Ordering::AcqRel) {
+                        crate::log_warn!(
+                            "motor/processos: fila de stdin de '{processo_id}' excedeu {} bytes; encerrando processo",
+                            self.limite_bytes
+                        );
+                        let _ = self.tx.send(ItemDeStdin::Fechar);
+                        let _ = morte_tx.send(ComandoMorte::MatarComMotivo(
+                            "fila de stdin excedeu o limite de 64 MiB".into(),
+                        ));
+                    }
+                    return false;
+                }
+                if self.tx.send(ItemDeStdin::Dados(dados)).is_err() {
+                    self.bytes_na_fila.fetch_sub(len, Ordering::AcqRel);
+                    return false;
+                }
+                true
+            }
+            ItemDeStdin::Fechar => {
+                let _ = self.tx.send(ItemDeStdin::Fechar);
+                true
+            }
+        }
+    }
+
+    fn fechar(&self) {
+        let _ = self.tx.send(ItemDeStdin::Fechar);
+    }
+}
+
 struct ProcessoAtivo {
-    stdin_tx: mpsc::UnboundedSender<ItemDeStdin>,
+    stdin: Arc<CanalStdin>,
     morte_tx: mpsc::UnboundedSender<ComandoMorte>,
     encerrado: watch::Receiver<bool>,
     cwd_seguro: Arc<CwdSeguro>,
@@ -172,35 +261,182 @@ struct MontagemPlugin {
     parciais: HashMap<String, MontagemArquivo>,
 }
 
-struct CacheRegraFirewall {
-    ttl: Duration,
-    entrada: std::sync::Mutex<Option<(Instant, bool)>>,
+/// Mensagem destinada ao túnel acompanhada da permissão de bytes no orçamento de saída.
+///
+/// O orçamento só é devolvido quando este item é descartado após a escrita no WebSocket.
+#[derive(Debug)]
+pub struct MensagemComOrcamento {
+    pub mensagem: MensagemDoComputador,
+    _permissao: OwnedSemaphorePermit,
 }
 
-impl CacheRegraFirewall {
-    fn novo(ttl: Duration) -> Self {
+impl MensagemComOrcamento {
+    /// Devolve a mensagem interna consumindo o envelope e liberando a permissão do orçamento.
+    pub fn into_mensagem(self) -> MensagemDoComputador {
+        self.mensagem
+    }
+}
+
+#[derive(Clone)]
+enum CanalSaidaInterno {
+    ComOrcamento {
+        tx: mpsc::Sender<MensagemComOrcamento>,
+        semaforo: Arc<Semaphore>,
+        orcamento_total: usize,
+    },
+    MpscLegado(mpsc::Sender<MensagemDoComputador>),
+}
+
+/// Canal de saída para o túnel com orçamento global de bytes em trânsito.
+#[derive(Clone)]
+pub struct SaidaComOrcamento {
+    interno: CanalSaidaInterno,
+}
+
+impl SaidaComOrcamento {
+    /// Cria um canal de saída com capacidade de mensagens e orçamento máximo de bytes em trânsito.
+    pub fn canal(
+        capacidade_mensagens: usize,
+        orcamento_bytes: usize,
+    ) -> (Self, mpsc::Receiver<MensagemComOrcamento>) {
+        let orcamento = orcamento_bytes.max(1);
+        let (tx, rx) = mpsc::channel(capacidade_mensagens.max(1));
+        let saida = Self {
+            interno: CanalSaidaInterno::ComOrcamento {
+                tx,
+                semaforo: Arc::new(Semaphore::new(orcamento)),
+                orcamento_total: orcamento,
+            },
+        };
+        (saida, rx)
+    }
+
+    /// Cria um canal de saída usando o orçamento padrão de 64 MiB (`ORCAMENTO_SAIDA_BYTES`).
+    pub fn padrao(capacidade_mensagens: usize) -> (Self, mpsc::Receiver<MensagemComOrcamento>) {
+        Self::canal(capacidade_mensagens, ORCAMENTO_SAIDA_BYTES)
+    }
+
+    /// Encapsula um `mpsc::Sender<MensagemDoComputador>` legado mantendo compatibilidade com o receptor atual.
+    pub fn de_mpsc(tx: mpsc::Sender<MensagemDoComputador>) -> Self {
         Self {
-            ttl,
-            entrada: std::sync::Mutex::new(None),
+            interno: CanalSaidaInterno::MpscLegado(tx),
         }
     }
 
-    fn verificar_com<F>(&self, consultar: F) -> bool
-    where
-        F: FnOnce() -> bool,
-    {
-        if let Ok(guarda) = self.entrada.lock() {
-            if let Some((instante, existe)) = *guarda {
-                if instante.elapsed() < self.ttl {
-                    return existe;
-                }
+    /// Quantidade de bytes ainda disponíveis no orçamento (ou `None` no modo mpsc legado).
+    pub fn orcamento_disponivel(&self) -> Option<usize> {
+        match &self.interno {
+            CanalSaidaInterno::ComOrcamento { semaforo, .. } => {
+                Some(semaforo.available_permits())
             }
+            CanalSaidaInterno::MpscLegado(_) => None,
         }
-        let existe = consultar();
-        if let Ok(mut guarda) = self.entrada.lock() {
-            *guarda = Some((Instant::now(), existe));
+    }
+
+    /// Adquire permissões equivalentes ao tamanho estimado da mensagem antes de enfileirá-la.
+    pub async fn send(&self, msg: MensagemDoComputador) -> Result<(), ()> {
+        match &self.interno {
+            CanalSaidaInterno::ComOrcamento {
+                tx,
+                semaforo,
+                orcamento_total,
+            } => {
+                let bytes = estimar_bytes_mensagem_saida(&msg);
+                let permits = bytes.clamp(1, *orcamento_total).min(u32::MAX as usize) as u32;
+                let permissao = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return Err(()),
+                    res = Arc::clone(semaforo).acquire_many_owned(permits) => {
+                        res.map_err(|_| ())?
+                    }
+                };
+                tx.send(MensagemComOrcamento {
+                    mensagem: msg,
+                    _permissao: permissao,
+                })
+                .await
+                .map_err(|_| ())
+            }
+            CanalSaidaInterno::MpscLegado(tx) => tx.send(msg).await.map_err(|_| ()),
         }
-        existe
+    }
+}
+
+impl From<mpsc::Sender<MensagemDoComputador>> for SaidaComOrcamento {
+    fn from(tx: mpsc::Sender<MensagemDoComputador>) -> Self {
+        Self::de_mpsc(tx)
+    }
+}
+
+fn estimar_bytes_mensagem_saida(msg: &MensagemDoComputador) -> usize {
+    match msg {
+        MensagemDoComputador::Ola {
+            versao_do_app,
+            nome_do_computador,
+            claude,
+            plugins,
+            capacidades,
+            ..
+        } => {
+            128 + versao_do_app.len()
+                + nome_do_computador.len()
+                + claude.versao.as_ref().map_or(0, String::len)
+                + plugins.iter().map(|p| p.len() + 4).sum::<usize>()
+                + capacidades.iter().map(|c| c.len() + 4).sum::<usize>()
+        }
+        MensagemDoComputador::Batida => 32,
+        MensagemDoComputador::Aberto {
+            processo_id,
+            config_dir,
+            ..
+        } => 64 + processo_id.len() + config_dir.len(),
+        MensagemDoComputador::Stdout { processo_id, linha }
+        | MensagemDoComputador::Stderr { processo_id, linha } => {
+            64 + processo_id.len() + linha.len()
+        }
+        MensagemDoComputador::Saiu {
+            processo_id,
+            sinal,
+            motivo,
+            ..
+        } => {
+            64 + processo_id.len()
+                + sinal.as_ref().map_or(0, String::len)
+                + motivo.as_ref().map_or(0, String::len)
+        }
+        MensagemDoComputador::Falha {
+            processo_id,
+            detalhe,
+            ..
+        } => 64 + processo_id.len() + detalhe.as_ref().map_or(0, String::len),
+        MensagemDoComputador::ArquivoDoCwdAck {
+            processo_id,
+            pedido_id,
+            ..
+        } => 64 + processo_id.len() + pedido_id.len(),
+        MensagemDoComputador::ListaCwd {
+            processo_id,
+            pedido_id,
+            itens,
+        } => {
+            64 + processo_id.len()
+                + pedido_id.len()
+                + itens
+                    .iter()
+                    .map(|i| 96 + i.caminho.len() + i.sha256.len())
+                    .sum::<usize>()
+        }
+        MensagemDoComputador::PedacoDoCwd {
+            processo_id,
+            pedido_id,
+            base64,
+            ..
+        } => 64 + processo_id.len() + pedido_id.len() + base64.len(),
+        MensagemDoComputador::ErroCwd {
+            processo_id,
+            pedido_id,
+            erro,
+        } => 64 + processo_id.len() + pedido_id.len() + erro.len(),
     }
 }
 
@@ -215,6 +451,9 @@ struct EstadoInterno {
     bytes_arquivo_processo: HashMap<String, u64>,
     arquivos_parciais: HashMap<(String, String), MontagemArquivo>,
     plugins_em_montagem: HashMap<String, MontagemPlugin>,
+    plugins_em_uso_por_processo: HashMap<String, HashSet<String>>,
+    uso_plugins: HashMap<String, u64>,
+    seq_uso_plugin: u64,
 }
 
 /// Gerencia os processos `claude.exe`, seus arquivos temporários e o cache de plugins.
@@ -222,13 +461,17 @@ struct EstadoInterno {
 pub struct GerenciadorDeProcessos {
     pastas: Pastas,
     isolamento: Arc<Result<Isolamento, String>>,
-    saida: mpsc::Sender<MensagemDoComputador>,
+    saida: SaidaComOrcamento,
     url_ws: String,
     prazo_cwd: Duration,
+    teto_arquivo_global_bytes: u64,
+    teto_plugins_disco_bytes: u64,
+    teto_stdin_bytes: usize,
     estado: Arc<Mutex<EstadoInterno>>,
     plugins: Arc<std::sync::Mutex<HashMap<String, PathBuf>>>,
+    trava_cota_plugins: Arc<Mutex<()>>,
     contagem_tx: watch::Sender<u32>,
-    cache_firewall: Arc<CacheRegraFirewall>,
+    cache_firewall: Arc<firewall::CacheEstadoFirewall>,
     #[cfg(test)]
     verificador_rede_teste: Option<VerificadorRedeFn>,
 }
@@ -241,7 +484,23 @@ impl GerenciadorDeProcessos {
         saida: mpsc::Sender<MensagemDoComputador>,
         url_ws: String,
     ) -> Self {
-        let plugins_iniciais = escanear_plugins_prontos(&pastas.plugins);
+        Self::novo_com_orcamento(
+            pastas,
+            isolamento,
+            SaidaComOrcamento::de_mpsc(saida),
+            url_ws,
+        )
+    }
+
+    /// Cria o gerenciador usando um canal [`SaidaComOrcamento`] explícito.
+    pub fn novo_com_orcamento(
+        pastas: Pastas,
+        isolamento: Arc<Result<Isolamento, String>>,
+        saida: SaidaComOrcamento,
+        url_ws: String,
+    ) -> Self {
+        let (plugins_iniciais, uso_plugins, seq_uso_plugin) =
+            escanear_plugins_prontos_com_uso(&pastas.plugins);
         let (contagem_tx, _) = watch::channel(0);
 
         Self {
@@ -250,6 +509,9 @@ impl GerenciadorDeProcessos {
             saida,
             url_ws,
             prazo_cwd: Duration::from_millis(protocolo::PRAZO_CWD_MS),
+            teto_arquivo_global_bytes: TETO_ARQUIVO_GLOBAL_BYTES,
+            teto_plugins_disco_bytes: TETO_PLUGINS_DISCO_BYTES,
+            teto_stdin_bytes: TETO_STDIN_PROCESSO_BYTES,
             estado: Arc::new(Mutex::new(EstadoInterno {
                 ativos: HashMap::new(),
                 reservados: HashSet::new(),
@@ -258,10 +520,16 @@ impl GerenciadorDeProcessos {
                 bytes_arquivo_processo: HashMap::new(),
                 arquivos_parciais: HashMap::new(),
                 plugins_em_montagem: HashMap::new(),
+                plugins_em_uso_por_processo: HashMap::new(),
+                uso_plugins,
+                seq_uso_plugin,
             })),
             plugins: Arc::new(std::sync::Mutex::new(plugins_iniciais)),
+            trava_cota_plugins: Arc::new(Mutex::new(())),
             contagem_tx,
-            cache_firewall: Arc::new(CacheRegraFirewall::novo(TTL_CACHE_FIREWALL)),
+            cache_firewall: Arc::new(firewall::CacheEstadoFirewall::novo(
+                firewall::TTL_CACHE_FIREWALL,
+            )),
             #[cfg(test)]
             verificador_rede_teste: None,
         }
@@ -409,7 +677,7 @@ impl GerenciadorDeProcessos {
             guarda.arquivos_parciais.clear();
 
             for (_id, proc_ativo) in guarda.ativos.iter() {
-                let _ = proc_ativo.stdin_tx.send(ItemDeStdin::Fechar);
+                proc_ativo.stdin.fechar();
                 let _ = proc_ativo.morte_tx.send(ComandoMorte::Kill);
                 encerramentos.push(proc_ativo.encerrado.clone());
                 transferencias.push(Arc::clone(&proc_ativo.transferencias));
@@ -502,6 +770,17 @@ impl GerenciadorDeProcessos {
                     "cota de 256 MiB de arquivo por processo excedida para '{processo_id}'"
                 ));
             }
+            let total_global: u64 = guarda
+                .bytes_arquivo_processo
+                .values()
+                .try_fold(0u64, |acc, &v| acc.checked_add(v))
+                .ok_or_else(|| "estouro de tamanho global de arquivos pendentes".to_string())?;
+            let novo_total_global = total_global
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| "estouro de tamanho global de arquivos pendentes".to_string())?;
+            if novo_total_global > self.teto_arquivo_global_bytes {
+                return Err("cota global de 512 MiB de arquivos pendentes excedida".into());
+            }
         }
 
         if parte == 0 {
@@ -553,6 +832,17 @@ impl GerenciadorDeProcessos {
                 return Err(format!(
                     "cota de 256 MiB de arquivo por processo excedida para '{processo_id}'"
                 ));
+            }
+            let total_global: u64 = guarda
+                .bytes_arquivo_processo
+                .values()
+                .try_fold(0u64, |acc, &v| acc.checked_add(v))
+                .ok_or_else(|| "estouro de tamanho global de arquivos pendentes".to_string())?;
+            let novo_total_global = total_global
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| "estouro de tamanho global de arquivos pendentes".to_string())?;
+            if novo_total_global > self.teto_arquivo_global_bytes {
+                return Err("cota global de 512 MiB de arquivos pendentes excedida".into());
             }
 
             if partes == 1 {
@@ -663,6 +953,9 @@ impl GerenciadorDeProcessos {
                 ));
             }
         }
+
+        self.garantir_cota_plugins_disco(Some(hash), bytes.len() as u64)
+            .await?;
 
         if parte == 0 {
             let plugins_c = plugins_dir.clone();
@@ -803,6 +1096,106 @@ impl GerenciadorDeProcessos {
         if let Ok(mut mapa) = self.plugins.lock() {
             mapa.insert(hash.to_string(), pasta_final);
         }
+        {
+            let mut guarda = self.estado.lock().await;
+            guarda.seq_uso_plugin = guarda.seq_uso_plugin.saturating_add(1);
+            let seq = guarda.seq_uso_plugin;
+            guarda.uso_plugins.insert(hash.to_string(), seq);
+        }
+        if let Err(e) = self.garantir_cota_plugins_disco(Some(hash), 0).await {
+            crate::log_warn!("motor/processos: {e}");
+        }
+        Ok(())
+    }
+
+    async fn garantir_cota_plugins_disco(
+        &self,
+        hash_protegido_atual: Option<&str>,
+        bytes_novos: u64,
+    ) -> Result<(), String> {
+        let _trava_cota = self.trava_cota_plugins.lock().await;
+        let plugins_dir = self.pastas.plugins.clone();
+        let inventario = tokio::task::spawn_blocking(move || inspecionar_plugins_disco(&plugins_dir))
+            .await
+            .map_err(|e| format!("falha ao inspecionar cota de plugins em disco: {e}"))?;
+
+        let mut total_bytes = inventario.total_bytes;
+        if total_bytes.saturating_add(bytes_novos) <= self.teto_plugins_disco_bytes {
+            return Ok(());
+        }
+
+        let mut para_remover: Vec<(String, PathBuf)> = Vec::new();
+        {
+            let mut guarda = self.estado.lock().await;
+            let mut protegidos: HashSet<String> = guarda
+                .plugins_em_uso_por_processo
+                .values()
+                .flat_map(|set| set.iter().cloned())
+                .collect();
+            for h in guarda.plugins_em_montagem.keys() {
+                protegidos.insert(h.clone());
+            }
+            if let Some(h) = hash_protegido_atual {
+                protegidos.insert(h.to_string());
+            }
+
+            for (hash_parcial, caminho, tamanho) in inventario.parciais {
+                if total_bytes.saturating_add(bytes_novos) <= self.teto_plugins_disco_bytes {
+                    break;
+                }
+                if guarda.plugins_em_montagem.contains_key(&hash_parcial)
+                    || hash_protegido_atual == Some(hash_parcial.as_str())
+                {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_sub(tamanho);
+                para_remover.push((format!("{hash_parcial}.parcial"), caminho));
+            }
+
+            if total_bytes.saturating_add(bytes_novos) > self.teto_plugins_disco_bytes {
+                let mut candidatos: Vec<(u64, String, PathBuf, u64)> = inventario
+                    .prontos
+                    .into_iter()
+                    .filter(|(hash, _, _)| !protegidos.contains(hash))
+                    .map(|(hash, caminho, tamanho)| {
+                        let rank = guarda.uso_plugins.get(&hash).copied().unwrap_or(0);
+                        (rank, hash, caminho, tamanho)
+                    })
+                    .collect();
+                candidatos.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+                let mut mapa_plugins = self.plugins.lock().ok();
+                for (_rank, hash, caminho, tamanho) in candidatos {
+                    if total_bytes.saturating_add(bytes_novos) <= self.teto_plugins_disco_bytes {
+                        break;
+                    }
+                    if let Some(ref mut mapa) = mapa_plugins {
+                        mapa.remove(&hash);
+                    }
+                    guarda.uso_plugins.remove(&hash);
+                    total_bytes = total_bytes.saturating_sub(tamanho);
+                    para_remover.push((hash, caminho));
+                }
+            }
+        }
+
+        if !para_remover.is_empty() {
+            tokio::task::spawn_blocking(move || {
+                for (rotulo, caminho) in para_remover {
+                    if let Err(e) = std::fs::remove_dir_all(&caminho) {
+                        crate::log_warn!(
+                            "motor/processos: falha ao remover plugin '{rotulo}' pela cota global: {e}"
+                        );
+                    }
+                }
+            })
+            .await
+            .map_err(|e| format!("falha ao remover plugins antigos em disco: {e}"))?;
+        }
+
+        if total_bytes.saturating_add(bytes_novos) > self.teto_plugins_disco_bytes {
+            return Err("cota global de 1 GiB de plugins em disco excedida".into());
+        }
         Ok(())
     }
 
@@ -811,6 +1204,7 @@ impl GerenciadorDeProcessos {
         guarda.reservados.remove(processo_id);
         guarda.filas_pendentes.remover(processo_id);
         guarda.bytes_arquivo_processo.remove(processo_id);
+        guarda.plugins_em_uso_por_processo.remove(processo_id);
         guarda
             .arquivos_parciais
             .retain(|(id, _), _| id != processo_id);
@@ -972,11 +1366,26 @@ impl GerenciadorDeProcessos {
             )
         })?;
 
-        let plugins_snapshot = self
-            .plugins
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let hashes_usados = extrair_hashes_plugins(args, env);
+        let plugins_snapshot = {
+            let mut guarda = self.estado.lock().await;
+            let mapa = self
+                .plugins
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            for hash in &hashes_usados {
+                if mapa.contains_key(hash) {
+                    guarda.seq_uso_plugin = guarda.seq_uso_plugin.saturating_add(1);
+                    let seq = guarda.seq_uso_plugin;
+                    guarda.uso_plugins.insert(hash.clone(), seq);
+                }
+            }
+            guarda
+                .plugins_em_uso_por_processo
+                .insert(processo_id.to_string(), hashes_usados);
+            mapa
+        };
 
         let contexto = preparar_contexto_abertura(
             args,
@@ -1061,11 +1470,16 @@ impl GerenciadorDeProcessos {
 
         let proc_isolado = Arc::new(proc_isolado);
 
-        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+        let (canal_stdin, stdin_rx, bytes_stdin_fila) = CanalStdin::novo(self.teto_stdin_bytes);
         let (morte_tx, morte_rx) = mpsc::unbounded_channel();
         let (encerrado_tx, encerrado_rx) = watch::channel(false);
 
-        let stdin_task = iniciar_escritor_stdin(child_stdin, stdin_rx, processo_id.to_string());
+        let stdin_task = iniciar_escritor_stdin(
+            child_stdin,
+            stdin_rx,
+            bytes_stdin_fila,
+            processo_id.to_string(),
+        );
         let stdout_task = iniciar_leitor_linha(
             child_stdout,
             processo_id.to_string(),
@@ -1092,14 +1506,16 @@ impl GerenciadorDeProcessos {
 
             if let Some(pendentes) = guarda.filas_pendentes.remover(processo_id) {
                 for item in pendentes {
-                    let _ = stdin_tx.send(item);
+                    if !canal_stdin.enviar_item(item, &morte_tx, processo_id) {
+                        break;
+                    }
                 }
             }
 
             guarda.ativos.insert(
                 processo_id.to_string(),
                 ProcessoAtivo {
-                    stdin_tx,
+                    stdin: canal_stdin,
                     morte_tx,
                     encerrado: encerrado_rx,
                     cwd_seguro,
@@ -1201,6 +1617,7 @@ impl GerenciadorDeProcessos {
             let ativo = guarda.ativos.remove(processo_id);
             guarda.filas_pendentes.remover(processo_id);
             guarda.bytes_arquivo_processo.remove(processo_id);
+            guarda.plugins_em_uso_por_processo.remove(processo_id);
             guarda
                 .arquivos_parciais
                 .retain(|(id, _), _| id != processo_id);
@@ -1501,7 +1918,10 @@ impl GerenciadorDeProcessos {
 
         let mut guarda = self.estado.lock().await;
         if let Some(ativo) = guarda.ativos.get(processo_id) {
-            let _ = ativo.stdin_tx.send(item);
+            let stdin = Arc::clone(&ativo.stdin);
+            let morte_tx = ativo.morte_tx.clone();
+            drop(guarda);
+            stdin.enviar_item(item, &morte_tx, processo_id);
             return;
         }
         if guarda.encerrados_recentes.iter().any(|id| id == processo_id) {
@@ -1518,7 +1938,7 @@ impl GerenciadorDeProcessos {
             return;
         };
 
-        let _ = ativo.stdin_tx.send(ItemDeStdin::Fechar);
+        ativo.stdin.fechar();
         let cmd = match sinal {
             SinalDeMorte::Sigterm => ComandoMorte::Term,
             SinalDeMorte::Sigkill => ComandoMorte::Kill,
@@ -1603,9 +2023,23 @@ async fn esperar_processo(
     }
 }
 
+struct GuardaBytesStdin {
+    contador: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for GuardaBytesStdin {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.contador.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
 fn iniciar_escritor_stdin<W>(
     mut stdin: W,
     mut rx: mpsc::UnboundedReceiver<ItemDeStdin>,
+    bytes_na_fila: Arc<AtomicUsize>,
     processo_id: String,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -1615,6 +2049,10 @@ where
         while let Some(item) = rx.recv().await {
             match item {
                 ItemDeStdin::Dados(dados) => {
+                    let _desconto = GuardaBytesStdin {
+                        contador: Arc::clone(&bytes_na_fila),
+                        bytes: dados.len(),
+                    };
                     let filtrado = politica::filtrar_stdin(&dados);
                     if filtrado.is_empty() {
                         continue;
@@ -1774,7 +2212,7 @@ fn truncar_utf8_ate_bytes(mut s: String, max_bytes: usize) -> String {
 fn iniciar_leitor_linha<R>(
     leitor: R,
     processo_id: String,
-    saida: mpsc::Sender<MensagemDoComputador>,
+    saida: SaidaComOrcamento,
     modo: ModoLeitor,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -1889,15 +2327,123 @@ fn validar_hash_plugin(plugins_base: &Path, hash: &str) -> Result<(), String> {
     pastas::juntar_seguro(plugins_base, hash).map(|_| ())
 }
 
-fn escanear_plugins_prontos(plugins_base: &Path) -> HashMap<String, PathBuf> {
-    let mut mapa = HashMap::new();
+struct InventarioPluginsDisco {
+    total_bytes: u64,
+    prontos: Vec<(String, PathBuf, u64)>,
+    parciais: Vec<(String, PathBuf, u64)>,
+}
+
+fn eh_reparse_ou_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn calcular_tamanho_pasta_seguro(raiz: &Path) -> u64 {
+    let Ok(meta_raiz) = std::fs::symlink_metadata(raiz) else {
+        return 0;
+    };
+    if eh_reparse_ou_symlink(&meta_raiz) {
+        return 0;
+    }
+    if meta_raiz.is_file() {
+        return meta_raiz.len();
+    }
+    if !meta_raiz.is_dir() {
+        return 0;
+    }
+
+    let mut total = 0u64;
+    let mut pilha = vec![raiz.to_path_buf()];
+    while let Some(dir) = pilha.pop() {
+        let Ok(entradas) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entrada in entradas.flatten() {
+            let caminho = entrada.path();
+            let Ok(meta) = std::fs::symlink_metadata(&caminho) else {
+                continue;
+            };
+            if eh_reparse_ou_symlink(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                pilha.push(caminho);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn inspecionar_plugins_disco(plugins_base: &Path) -> InventarioPluginsDisco {
+    let mut inventario = InventarioPluginsDisco {
+        total_bytes: 0,
+        prontos: Vec::new(),
+        parciais: Vec::new(),
+    };
     let Ok(entradas) = std::fs::read_dir(plugins_base) else {
-        return mapa;
+        return inventario;
     };
 
     for entrada in entradas.flatten() {
         let caminho = entrada.path();
-        if !caminho.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&caminho) else {
+            continue;
+        };
+        if eh_reparse_ou_symlink(&meta) {
+            continue;
+        }
+        let tamanho = calcular_tamanho_pasta_seguro(&caminho);
+        inventario.total_bytes = inventario.total_bytes.saturating_add(tamanho);
+        if !meta.is_dir() {
+            continue;
+        }
+        let Some(nome) = entrada.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if nome.starts_with('.') {
+            continue;
+        }
+        if let Some(hash_parcial) = nome.strip_suffix(".parcial") {
+            if !hash_parcial.is_empty() {
+                inventario
+                    .parciais
+                    .push((hash_parcial.to_string(), caminho, tamanho));
+            }
+        } else {
+            inventario.prontos.push((nome, caminho, tamanho));
+        }
+    }
+
+    inventario
+}
+
+fn escanear_plugins_prontos_com_uso(
+    plugins_base: &Path,
+) -> (HashMap<String, PathBuf>, HashMap<String, u64>, u64) {
+    let mut mapa = HashMap::new();
+    let mut encontrados: Vec<(u128, String, PathBuf)> = Vec::new();
+    let Ok(entradas) = std::fs::read_dir(plugins_base) else {
+        return (mapa, HashMap::new(), 0);
+    };
+
+    for entrada in entradas.flatten() {
+        let caminho = entrada.path();
+        let Ok(meta) = std::fs::symlink_metadata(&caminho) else {
+            continue;
+        };
+        if eh_reparse_ou_symlink(&meta) || !meta.is_dir() {
             continue;
         }
         let Some(nome) = entrada.file_name().to_str().map(str::to_string) else {
@@ -1906,10 +2452,51 @@ fn escanear_plugins_prontos(plugins_base: &Path) -> HashMap<String, PathBuf> {
         if nome.starts_with('.') || nome.ends_with(".parcial") {
             continue;
         }
-        mapa.insert(nome, caminho);
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        mapa.insert(nome.clone(), caminho.clone());
+        encontrados.push((mtime_ns, nome, caminho));
     }
 
-    mapa
+    encontrados.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut uso = HashMap::with_capacity(encontrados.len());
+    let mut seq = 0u64;
+    for (_, nome, _) in encontrados {
+        seq = seq.saturating_add(1);
+        uso.insert(nome, seq);
+    }
+
+    (mapa, uso, seq)
+}
+
+fn extrair_hashes_plugins_de_texto(texto: &str, out: &mut HashSet<String>) {
+    let mut resto = texto;
+    while let Some(inicio) = resto.find("{{PLUGIN:") {
+        let apos = &resto[inicio + "{{PLUGIN:".len()..];
+        let Some(fim) = apos.find("}}") else {
+            break;
+        };
+        let hash = &apos[..fim];
+        if !hash.is_empty() {
+            out.insert(hash.to_string());
+        }
+        resto = &apos[fim + "}}".len()..];
+    }
+}
+
+fn extrair_hashes_plugins(args: &[String], env: &BTreeMap<String, String>) -> HashSet<String> {
+    let mut hashes = HashSet::new();
+    for arg in args {
+        extrair_hashes_plugins_de_texto(arg, &mut hashes);
+    }
+    for valor in env.values() {
+        extrair_hashes_plugins_de_texto(valor, &mut hashes);
+    }
+    hashes
 }
 
 fn garantir_absoluto(caminho: &Path) -> PathBuf {
@@ -2058,7 +2645,7 @@ async fn finalizar_erro_upload(
     pedido_id: String,
     erro: String,
     transferencias: &EstadoTransferenciasProcesso,
-    saida: &mpsc::Sender<MensagemDoComputador>,
+    saida: &SaidaComOrcamento,
 ) {
     {
         let mut uploads = transferencias.uploads.lock().await;
@@ -2083,7 +2670,7 @@ async fn executar_upload_cwd(
     mut rx: mpsc::UnboundedReceiver<PedidoArquivoCwd>,
     cwd_seguro: Arc<CwdSeguro>,
     transferencias: Arc<EstadoTransferenciasProcesso>,
-    saida: mpsc::Sender<MensagemDoComputador>,
+    saida: SaidaComOrcamento,
     prazo: Duration,
 ) {
     if inicial.partes == 0 || inicial.parte != 0 {
@@ -2797,39 +3384,33 @@ fn ler_cwd_sincrono(
     Ok(conteudo)
 }
 
-fn verificar_rede_e_firewall(cache: &CacheRegraFirewall) -> Result<(), String> {
-    match existe_rede_conectada_publica() {
-        Ok(false) => Ok(()),
-        Ok(true) => {
-            if cache.verificar_com(consultar_regra_firewall_netsh) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "rede conectada é Pública e a regra de firewall '{REGRA_FIREWALL_AGENTE}' não existe"
-                ))
-            }
-        }
-        Err(e) => {
-            crate::log_warn!(
-                "motor/processos: falha ao consultar INetworkListManager ({e}); conferindo regra de firewall"
-            );
-            if cache.verificar_com(consultar_regra_firewall_netsh) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "não foi possível confirmar rede privada e a regra de firewall '{REGRA_FIREWALL_AGENTE}' não existe: {e}"
-                ))
-            }
-        }
+struct FontePoliticaRedeReal {
+    cache_firewall: Arc<firewall::CacheEstadoFirewall>,
+}
+
+impl firewall::FontePoliticaRede for FontePoliticaRedeReal {
+    fn estado_firewall(&self) -> Result<firewall::EstadoDoFirewall, String> {
+        self.cache_firewall.obter_ou_consultar(firewall::estado)
+    }
+
+    fn estado_redes(&self) -> Result<firewall::EstadoDasRedes, String> {
+        inspecionar_redes_conectadas()
     }
 }
 
+fn verificar_rede_e_firewall(cache: &Arc<firewall::CacheEstadoFirewall>) -> Result<(), String> {
+    let fonte = FontePoliticaRedeReal {
+        cache_firewall: Arc::clone(cache),
+    };
+    firewall::avaliar_politica(cfg!(debug_assertions), &fonte)
+}
+
 #[cfg(windows)]
-fn existe_rede_conectada_publica() -> Result<bool, String> {
+fn inspecionar_redes_conectadas() -> Result<firewall::EstadoDasRedes, String> {
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
     use windows::Win32::Networking::NetworkListManager::{
         INetwork, INetworkListManager, NetworkListManager, NLM_ENUM_NETWORK_CONNECTED,
-        NLM_NETWORK_CATEGORY_PUBLIC,
+        NLM_NETWORK_CATEGORY_PRIVATE, NLM_NETWORK_CATEGORY_PUBLIC,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -2863,6 +3444,9 @@ fn existe_rede_conectada_publica() -> Result<bool, String> {
     let enum_redes = unsafe { manager.GetNetworks(NLM_ENUM_NETWORK_CONNECTED) }
         .map_err(|e| format!("INetworkListManager::GetNetworks falhou: {e}"))?;
 
+    let mut conectadas = 0usize;
+    let mut tem_publica = false;
+    let mut todas_privadas = true;
     let mut buf: [Option<INetwork>; 1] = [None];
     loop {
         buf[0] = None;
@@ -2874,54 +3458,30 @@ fn existe_rede_conectada_publica() -> Result<bool, String> {
             break;
         }
         if let Some(rede) = buf[0].take() {
+            conectadas += 1;
             let cat = unsafe { rede.GetCategory() }
                 .map_err(|e| format!("INetwork::GetCategory falhou: {e}"))?;
             if cat == NLM_NETWORK_CATEGORY_PUBLIC {
-                return Ok(true);
+                tem_publica = true;
+            }
+            if cat != NLM_NETWORK_CATEGORY_PRIVATE {
+                todas_privadas = false;
             }
         }
     }
 
-    Ok(false)
+    Ok(firewall::EstadoDasRedes {
+        tem_publica,
+        todas_privadas: conectadas > 0 && todas_privadas,
+    })
 }
 
 #[cfg(not(windows))]
-fn existe_rede_conectada_publica() -> Result<bool, String> {
-    Ok(false)
-}
-
-#[cfg(windows)]
-fn consultar_regra_firewall_netsh() -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let netsh = std::env::var_os("SystemRoot")
-        .map(|root| PathBuf::from(root).join("System32").join("netsh.exe"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from("netsh.exe"));
-
-    match std::process::Command::new(netsh)
-        .args([
-            "advfirewall",
-            "firewall",
-            "show",
-            "rule",
-            &format!("name={REGRA_FIREWALL_AGENTE}"),
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(out) => out.status.success(),
-        Err(e) => {
-            crate::log_warn!("motor/processos: falha ao executar netsh advfirewall: {e}");
-            false
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn consultar_regra_firewall_netsh() -> bool {
-    true
+fn inspecionar_redes_conectadas() -> Result<firewall::EstadoDasRedes, String> {
+    Ok(firewall::EstadoDasRedes {
+        tem_publica: false,
+        todas_privadas: true,
+    })
 }
 
 #[cfg(test)]
@@ -3071,7 +3631,8 @@ mod tests {
 
         let (escrita, mut leitura) = tokio::io::duplex(512);
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
-        let tarefa = iniciar_escritor_stdin(escrita, stdin_rx, "p_stdin".into());
+        let contador = Arc::new(AtomicUsize::new(0));
+        let tarefa = iniciar_escritor_stdin(escrita, stdin_rx, contador, "p_stdin".into());
 
         stdin_tx
             .send(ItemDeStdin::Dados(
@@ -3098,11 +3659,31 @@ mod tests {
             self
         }
 
+        fn com_fonte_rede_para_teste(
+            mut self,
+            eh_debug: bool,
+            fonte: Arc<dyn firewall::FontePoliticaRede>,
+        ) -> Self {
+            self.verificador_rede_teste =
+                Some(Arc::new(move || firewall::avaliar_politica(eh_debug, fonte.as_ref())));
+            self
+        }
+
+        fn com_teto_arquivo_global_para_teste(mut self, teto: u64) -> Self {
+            self.teto_arquivo_global_bytes = teto;
+            self
+        }
+
+        fn com_teto_plugins_para_teste(mut self, teto: u64) -> Self {
+            self.teto_plugins_disco_bytes = teto;
+            self
+        }
+
         async fn inserir_ativo_para_teste(&self, processo_id: &str, cwd: &str) {
             let cwd_seguro = Arc::new(
                 CwdSeguro::abrir(&self.pastas.trabalho, cwd).expect("cwd de teste deve abrir"),
             );
-            let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
+            let (stdin, _stdin_rx, _) = CanalStdin::novo(self.teto_stdin_bytes);
             let (morte_tx, mut morte_rx) = mpsc::unbounded_channel();
             let (encerrado_tx, encerrado_rx) = watch::channel(false);
             tokio::spawn(async move {
@@ -3118,7 +3699,7 @@ mod tests {
             guarda.ativos.insert(
                 processo_id.to_string(),
                 ProcessoAtivo {
-                    stdin_tx,
+                    stdin,
                     morte_tx,
                     encerrado: encerrado_rx,
                     cwd_seguro,
@@ -3134,7 +3715,11 @@ mod tests {
         let dir = terminal::pasta(pastas);
         std::fs::create_dir_all(&dir).unwrap();
         let pwsh_bytes = b"pwsh-simulado";
+        let pwsh_dll_bytes = b"pwsh-dll-simulada";
+        let sma_dll_bytes = b"sma-dll-simulada";
         std::fs::write(dir.join("pwsh.exe"), pwsh_bytes).unwrap();
+        std::fs::write(dir.join("pwsh.dll"), pwsh_dll_bytes).unwrap();
+        std::fs::write(dir.join("System.Management.Automation.dll"), sma_dll_bytes).unwrap();
         std::fs::write(dir.join("gancho.dll"), GANCHO_TESTE).unwrap();
         let verificado = serde_json::json!({
             "versao": terminal::VERSAO,
@@ -3145,6 +3730,24 @@ mod tests {
             "gancho": {
                 "sha256": sha256_hex_de_bytes(GANCHO_TESTE),
                 "size": GANCHO_TESTE.len() as u64,
+            },
+            "arquivos": {
+                "pwsh.exe": {
+                    "sha256": sha256_hex_de_bytes(pwsh_bytes),
+                    "size": pwsh_bytes.len() as u64,
+                },
+                "pwsh.dll": {
+                    "sha256": sha256_hex_de_bytes(pwsh_dll_bytes),
+                    "size": pwsh_dll_bytes.len() as u64,
+                },
+                "System.Management.Automation.dll": {
+                    "sha256": sha256_hex_de_bytes(sma_dll_bytes),
+                    "size": sma_dll_bytes.len() as u64,
+                },
+                "gancho.dll": {
+                    "sha256": sha256_hex_de_bytes(GANCHO_TESTE),
+                    "size": GANCHO_TESTE.len() as u64,
+                },
             },
         });
         std::fs::write(dir.join("verificado.json"), verificado.to_string()).unwrap();
@@ -4187,22 +4790,40 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let chamadas = AtomicUsize::new(0);
-        let cache = CacheRegraFirewall::novo(Duration::from_millis(30));
-        assert!(!cache.verificar_com(|| {
-            chamadas.fetch_add(1, Ordering::SeqCst);
-            false
-        }));
-        assert!(!cache.verificar_com(|| {
-            chamadas.fetch_add(1, Ordering::SeqCst);
-            true
-        }));
+        let cache = firewall::CacheEstadoFirewall::novo(Duration::from_millis(30));
+        let est_ausente = cache
+            .obter_ou_consultar(|| {
+                chamadas.fetch_add(1, Ordering::SeqCst);
+                Ok(firewall::EstadoDoFirewall {
+                    regras_ok: false,
+                    firewall_ativo: true,
+                })
+            })
+            .unwrap();
+        assert!(!est_ausente.regras_ok);
+        let est_cache = cache
+            .obter_ou_consultar(|| {
+                chamadas.fetch_add(1, Ordering::SeqCst);
+                Ok(firewall::EstadoDoFirewall {
+                    regras_ok: true,
+                    firewall_ativo: true,
+                })
+            })
+            .unwrap();
+        assert!(!est_cache.regras_ok);
         assert_eq!(chamadas.load(Ordering::SeqCst), 1, "resultado deve vir do cache dentro do TTL");
 
         std::thread::sleep(Duration::from_millis(45));
-        assert!(cache.verificar_com(|| {
-            chamadas.fetch_add(1, Ordering::SeqCst);
-            true
-        }));
+        let est_atualizado = cache
+            .obter_ou_consultar(|| {
+                chamadas.fetch_add(1, Ordering::SeqCst);
+                Ok(firewall::EstadoDoFirewall {
+                    regras_ok: true,
+                    firewall_ativo: true,
+                })
+            })
+            .unwrap();
+        assert!(est_atualizado.regras_ok);
         assert_eq!(chamadas.load(Ordering::SeqCst), 2, "após TTL deve reconsultar");
 
         let raiz = nova_pasta_teste_proc("rede_politica");
@@ -4218,10 +4839,7 @@ mod tests {
             tx,
             "wss://flow.example/motor/tunel".into(),
         )
-        .com_rede_para_teste(Err(
-            "rede conectada é Pública e a regra de firewall 'Haxys Flow - agente isolado' não existe"
-                .into(),
-        ));
+        .com_rede_para_teste(Err(firewall::MOTIVO_PROTECAO_REDE_AUSENTE.into()));
 
         ger.tratar(MensagemParaOComputador::Abrir {
             processo_id: "p-rede".into(),
@@ -4237,8 +4855,8 @@ mod tests {
             MensagemDoComputador::Falha {
                 processo_id,
                 motivo: MotivoDaFalhaNoComputador::Politica,
-                ..
-            } if processo_id == "p-rede"
+                detalhe: Some(detalhe),
+            } if processo_id == "p-rede" && detalhe == firewall::MOTIVO_PROTECAO_REDE_AUSENTE
         ));
         assert!(!pastas.processos.join("p-rede").exists());
         let _ = std::fs::remove_dir_all(&raiz);
@@ -4256,7 +4874,7 @@ mod tests {
         let task_out = iniciar_leitor_linha(
             leitura_out,
             "p-gigante".into(),
-            saida_tx.clone(),
+            saida_tx.clone().into(),
             ModoLeitor::Stdout(morte_tx),
         );
 
@@ -4297,7 +4915,7 @@ mod tests {
         let task_err = iniciar_leitor_linha(
             leitura_err,
             "p-err".into(),
-            saida_tx,
+            saida_tx.into(),
             ModoLeitor::Stderr,
         );
 
@@ -4855,5 +5473,377 @@ mod tests {
         assert_eq!(ger.contagem(), 0);
 
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    struct FonteRedeFalsaTeste {
+        firewall: Result<firewall::EstadoDoFirewall, String>,
+        redes: Result<firewall::EstadoDasRedes, String>,
+    }
+
+    impl firewall::FontePoliticaRede for FonteRedeFalsaTeste {
+        fn estado_firewall(&self) -> Result<firewall::EstadoDoFirewall, String> {
+            self.firewall.clone()
+        }
+
+        fn estado_redes(&self) -> Result<firewall::EstadoDasRedes, String> {
+            self.redes.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn politica_abertura_por_trait_falsa_recusa_ou_permite() {
+        let raiz = nova_pasta_teste_proc("trait_rede");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+        preparar_claude_teste(&pastas, "2.1.332", b"dummy");
+        preparar_terminal_teste(&pastas);
+
+        // 1) Release com regra ausente/desabilitada/SID errado recusa como Politica
+        let (tx1, mut rx1) = mpsc::channel(8);
+        let ger1 = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("chegou no isolamento".into())),
+            tx1,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_fonte_rede_para_teste(
+            false,
+            Arc::new(FonteRedeFalsaTeste {
+                firewall: Ok(firewall::EstadoDoFirewall {
+                    regras_ok: false,
+                    firewall_ativo: true,
+                }),
+                redes: Ok(firewall::EstadoDasRedes {
+                    tem_publica: false,
+                    todas_privadas: true,
+                }),
+            }),
+        );
+        ger1.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-fw-1".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+        assert!(matches!(
+            rx1.recv().await.unwrap(),
+            MensagemDoComputador::Falha {
+                motivo: MotivoDaFalhaNoComputador::Politica,
+                detalhe: Some(d),
+                ..
+            } if d == firewall::MOTIVO_PROTECAO_REDE_AUSENTE
+        ));
+
+        // 2) Release com firewall desligado em rede pública recusa como Politica
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let ger2 = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("chegou no isolamento".into())),
+            tx2,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_fonte_rede_para_teste(
+            false,
+            Arc::new(FonteRedeFalsaTeste {
+                firewall: Ok(firewall::EstadoDoFirewall {
+                    regras_ok: true,
+                    firewall_ativo: false,
+                }),
+                redes: Ok(firewall::EstadoDasRedes {
+                    tem_publica: true,
+                    todas_privadas: false,
+                }),
+            }),
+        );
+        ger2.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-fw-2".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+        assert!(matches!(
+            rx2.recv().await.unwrap(),
+            MensagemDoComputador::Falha {
+                motivo: MotivoDaFalhaNoComputador::Politica,
+                detalhe: Some(d),
+                ..
+            } if d == firewall::MOTIVO_PROTECAO_REDE_AUSENTE
+        ));
+
+        // 3) Release com firewall desligado mas todas as redes Privadas passa da rede até o isolamento
+        let (tx3, mut rx3) = mpsc::channel(8);
+        let ger3 = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("chegou no isolamento".into())),
+            tx3,
+            "wss://flow.example/motor/tunel".into(),
+        )
+        .com_fonte_rede_para_teste(
+            false,
+            Arc::new(FonteRedeFalsaTeste {
+                firewall: Ok(firewall::EstadoDoFirewall {
+                    regras_ok: true,
+                    firewall_ativo: false,
+                }),
+                redes: Ok(firewall::EstadoDasRedes {
+                    tem_publica: false,
+                    todas_privadas: true,
+                }),
+            }),
+        );
+        ger3.tratar(MensagemParaOComputador::Abrir {
+            processo_id: "p-fw-3".into(),
+            versao_do_claude: "2.1.332".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            cwd: "ag1/cli1".into(),
+        })
+        .await;
+        assert!(matches!(
+            rx3.recv().await.unwrap(),
+            MensagemDoComputador::Falha {
+                motivo: MotivoDaFalhaNoComputador::Erro,
+                detalhe: Some(d),
+                ..
+            } if d.contains("chegou no isolamento")
+        ));
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn cota_global_arquivo_soma_processos_e_libera_ao_limpar() {
+        let raiz = nova_pasta_teste_proc("cota_global_arq");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+
+        let (tx, _rx) = mpsc::channel(16);
+        let ger_padrao = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("sem isolamento".into())),
+            tx.clone(),
+            "wss://flow.example/motor/tunel".into(),
+        );
+        assert_eq!(ger_padrao.teto_arquivo_global_bytes, 512 * 1024 * 1024);
+
+        let ger = ger_padrao.com_teto_arquivo_global_para_teste(16);
+        assert!(ger
+            .tratar_arquivo("p-g1", "a.txt", 0, 1, &STANDARD.encode(&[b'a'; 10]))
+            .await
+            .is_ok());
+        assert!(ger
+            .tratar_arquivo("p-g2", "b.txt", 0, 1, &STANDARD.encode(&[b'b'; 7]))
+            .await
+            .is_err());
+        assert!(ger
+            .tratar_arquivo("p-g2", "b.txt", 0, 1, &STANDARD.encode(&[b'b'; 6]))
+            .await
+            .is_ok());
+
+        ger.limpar_pre_abertura("p-g1").await;
+        assert!(ger
+            .tratar_arquivo("p-g2", "c.txt", 0, 1, &STANDARD.encode(&[b'c'; 10]))
+            .await
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn cota_global_plugins_evicta_menos_usados_e_preserva_em_uso() {
+        let raiz = nova_pasta_teste_proc("cota_plugins");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+
+        let (tx, _rx) = mpsc::channel(16);
+        let ger_padrao = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("sem isolamento".into())),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        );
+        assert_eq!(ger_padrao.teto_plugins_disco_bytes, 1024 * 1024 * 1024);
+
+        let ger = ger_padrao.com_teto_plugins_para_teste(25);
+        // h1 (10 bytes), depois h2 (10 bytes)
+        ger.tratar_plugin("h1", "a.bin", 0, 1, &STANDARD.encode(&[1u8; 10]))
+            .await
+            .unwrap();
+        ger.tratar_plugin_pronto("h1").await.unwrap();
+        ger.tratar_plugin("h2", "a.bin", 0, 1, &STANDARD.encode(&[2u8; 10]))
+            .await
+            .unwrap();
+        ger.tratar_plugin_pronto("h2").await.unwrap();
+
+        // Marca h1 como em uso por um processo ativo; h2 fica livre e é evictado quando h3 (10 bytes) entra.
+        {
+            let mut guarda = ger.estado.lock().await;
+            let mut conjunto = HashSet::new();
+            conjunto.insert("h1".to_string());
+            guarda
+                .plugins_em_uso_por_processo
+                .insert("p-ativo".to_string(), conjunto);
+            guarda.seq_uso_plugin += 1;
+            let seq = guarda.seq_uso_plugin;
+            guarda.uso_plugins.insert("h1".to_string(), seq);
+        }
+
+        ger.tratar_plugin("h3", "a.bin", 0, 1, &STANDARD.encode(&[3u8; 10]))
+            .await
+            .unwrap();
+        ger.tratar_plugin_pronto("h3").await.unwrap();
+
+        assert!(pastas.plugins.join("h1").exists(), "plugin em uso não pode ser removido");
+        assert!(!pastas.plugins.join("h2").exists(), "plugin livre deve ser removido");
+        assert!(pastas.plugins.join("h3").exists(), "novo plugin deve permanecer");
+        assert_eq!(ger.plugins_prontos(), vec!["h1".to_string(), "h3".to_string()]);
+
+        // Se h1 e h3 estiverem ambos em uso e ocuparem 20 bytes (teto 25), h4 de 10 bytes falha.
+        {
+            let mut guarda = ger.estado.lock().await;
+            guarda
+                .plugins_em_uso_por_processo
+                .get_mut("p-ativo")
+                .unwrap()
+                .insert("h3".to_string());
+        }
+        assert!(ger
+            .tratar_plugin("h4", "a.bin", 0, 1, &STANDARD.encode(&[4u8; 10]))
+            .await
+            .is_err());
+
+        // Libera h1 e h3 com h1 sendo mais recente que h3 -> h5 (10 bytes) evicta h3 (menos usado).
+        {
+            let mut guarda = ger.estado.lock().await;
+            guarda.plugins_em_uso_por_processo.clear();
+            guarda.seq_uso_plugin += 1;
+            let seq = guarda.seq_uso_plugin;
+            guarda.uso_plugins.insert("h1".to_string(), seq);
+        }
+        ger.tratar_plugin("h5", "a.bin", 0, 1, &STANDARD.encode(&[5u8; 10]))
+            .await
+            .unwrap();
+        ger.tratar_plugin_pronto("h5").await.unwrap();
+        assert!(pastas.plugins.join("h1").exists());
+        assert!(!pastas.plugins.join("h3").exists());
+        assert!(pastas.plugins.join("h5").exists());
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn stdin_processo_ativo_acima_do_teto_mata_com_motivo() {
+        let raiz = nova_pasta_teste_proc("stdin_teto");
+        let pastas = Pastas::de_base(raiz.clone());
+        pastas.criar_todas().unwrap();
+
+        let (tx, _rx) = mpsc::channel(8);
+        let ger = GerenciadorDeProcessos::novo(
+            pastas.clone(),
+            Arc::new(Err("sem isolamento".into())),
+            tx,
+            "wss://flow.example/motor/tunel".into(),
+        );
+        assert_eq!(ger.teto_stdin_bytes, 64 * 1024 * 1024);
+
+        let (canal, mut stdin_rx, bytes_fila) = CanalStdin::novo(16);
+        let (morte_tx, mut morte_rx) = mpsc::unbounded_channel();
+        let (encerrado_tx, encerrado_rx) = watch::channel(false);
+        let cwd_seguro = Arc::new(CwdSeguro::abrir(&pastas.trabalho, "ag1/cli1").unwrap());
+
+        {
+            let mut guarda = ger.estado.lock().await;
+            guarda.ativos.insert(
+                "p-stdin-teto".to_string(),
+                ProcessoAtivo {
+                    stdin: canal,
+                    morte_tx,
+                    encerrado: encerrado_rx,
+                    cwd_seguro,
+                    transferencias: EstadoTransferenciasProcesso::novo(),
+                },
+            );
+        }
+
+        // Dentro do teto (10 bytes): aceita sem matar
+        ger.tratar(MensagemParaOComputador::Stdin {
+            processo_id: "p-stdin-teto".into(),
+            dados: "0123456789".into(),
+        })
+        .await;
+        assert_eq!(bytes_fila.load(Ordering::Acquire), 10);
+        assert!(morte_rx.try_recv().is_err());
+
+        // Acima do teto (+7 = 17 > 16): mata com motivo e envia Fechar
+        ger.tratar(MensagemParaOComputador::Stdin {
+            processo_id: "p-stdin-teto".into(),
+            dados: "abcdefg".into(),
+        })
+        .await;
+
+        let cmd = tokio::time::timeout(Duration::from_secs(2), morte_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match cmd {
+            ComandoMorte::MatarComMotivo(motivo) => assert!(motivo.contains("64 MiB")),
+            _ => panic!("esperava ComandoMorte::MatarComMotivo"),
+        }
+        assert!(matches!(stdin_rx.recv().await, Some(ItemDeStdin::Dados(_))));
+        assert!(matches!(stdin_rx.recv().await, Some(ItemDeStdin::Fechar)));
+        let _ = encerrado_tx.send(true);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[tokio::test]
+    async fn saida_com_orcamento_bloqueia_e_libera_ao_consumir() {
+        assert_eq!(ORCAMENTO_SAIDA_BYTES, 64 * 1024 * 1024);
+
+        let (saida, mut rx) = SaidaComOrcamento::canal(16, 200);
+        assert_eq!(saida.orcamento_disponivel(), Some(200));
+
+        let msg1 = MensagemDoComputador::Stdout {
+            processo_id: "p1".into(),
+            linha: "a".repeat(70),
+        };
+        let msg2 = MensagemDoComputador::Stdout {
+            processo_id: "p1".into(),
+            linha: "b".repeat(70),
+        };
+
+        // Primeira mensagem (~136 bytes) cabe em 200
+        saida.send(msg1).await.unwrap();
+        assert!(saida.orcamento_disponivel().unwrap() < 200);
+
+        // Segunda mensagem (~136 bytes) excede o restante e bloqueia
+        let saida_clone = saida.clone();
+        let tarefa = tokio::spawn(async move { saida_clone.send(msg2).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !tarefa.is_finished(),
+            "envio deve bloquear enquanto orçamento estiver esgotado"
+        );
+
+        // Ao receber e descartar a primeira (como o túnel faz após escrever no WebSocket), libera a segunda
+        let recebida1 = rx.recv().await.unwrap();
+        assert!(matches!(
+            recebida1.mensagem,
+            MensagemDoComputador::Stdout { .. }
+        ));
+        drop(recebida1);
+
+        tokio::time::timeout(Duration::from_secs(2), tarefa)
+            .await
+            .expect("segunda mensagem deve desbloquear após liberação")
+            .unwrap()
+            .unwrap();
+
+        let recebida2 = rx.recv().await.unwrap();
+        drop(recebida2);
+        assert_eq!(saida.orcamento_disponivel(), Some(200));
     }
 }
