@@ -35,6 +35,8 @@ futures-util = "0.3"
 base64 = "0.22"
 # Conferência do sha256 do binário do Claude baixado contra o manifesto oficial.
 sha2 = "0.10"
+# Extração segura do PowerShell 7 portátil oficial (apenas deflate, sem codecs extras).
+zip = { version = "4", default-features = false, features = ["deflate"] }
 # Download em streaming do manifesto e do binário do Claude usando o provedor rustls/ring já no grafo.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "charset", "http2", "system-proxy", "json", "stream"] }
 # Guarda segura do token de pareamento do motor no Gerenciador de Credenciais do Windows.
@@ -63,4 +65,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
+    "Win32_System_IO",
+    "Win32_Networking_NetworkListManager",
+    "Win32_System_Com",
 ] }
