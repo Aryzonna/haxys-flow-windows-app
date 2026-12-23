@@ -260,7 +260,11 @@ async fn conduzir_conexao(
 
     let (ws_tx, mut ws_rx) = ws_stream.split();
     let (saida_tx, mut saida_rx) = mpsc::channel::<MensagemDoComputador>(CAPACIDADE_CANAL_SAIDA);
-    let processos = GerenciadorDeProcessos::novo(motor.pastas().clone(), saida_tx.clone());
+    let processos = GerenciadorDeProcessos::novo(
+        motor.pastas().clone(),
+        std::sync::Arc::clone(motor.isolamento()),
+        saida_tx.clone(),
+    );
     let mut contagem_rx = processos.observar_contagem();
 
     let (escritor_caiu_tx, mut escritor_caiu_rx) = oneshot::channel::<String>();

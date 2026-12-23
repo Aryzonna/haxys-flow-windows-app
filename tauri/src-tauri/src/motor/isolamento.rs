@@ -121,7 +121,8 @@ mod imp {
     use windows::core::{w, Error as WinError, HRESULT, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS,
-        HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HLOCAL, STILL_ACTIVE, WAIT_OBJECT_0,
+        SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HLOCAL, STILL_ACTIVE,
+        WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSidToSidW,
@@ -494,6 +495,8 @@ mod imp {
                 return Err("handle do processo inválido".into());
             }
 
+            // Em bloco próprio: o HANDLE cru não é Send e não pode viver através do `.await`.
+            let guard = {
             let mut duplicado = HANDLE::default();
             unsafe {
                 let atual = GetCurrentProcess();
@@ -508,7 +511,8 @@ mod imp {
                 )
                 .map_err(|e| format!("DuplicateHandle falhou: {e}"))?;
             }
-            let guard = HandleSeguro(duplicado);
+            HandleSeguro(duplicado)
+            };
 
             tokio::task::spawn_blocking(move || {
                 let guard = guard;
@@ -846,6 +850,12 @@ mod tests {
             env.insert(
                 "TMP".into(),
                 pastas.tmp.to_string_lossy().into_owned(),
+            );
+            // Sem LOCALAPPDATA o CreateProcessW de AppContainer falha com 203 (medido no spike).
+            let _ = std::fs::create_dir_all(pastas.appdata_local());
+            env.insert(
+                "LOCALAPPDATA".into(),
+                pastas.appdata_local().to_string_lossy().into_owned(),
             );
             env
         }
