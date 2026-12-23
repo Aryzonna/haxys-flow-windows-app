@@ -195,6 +195,99 @@ pub fn avaliar_politica(eh_debug: bool, fonte: &dyn FontePoliticaRede) -> Result
     }
 }
 
+/// Argumento com que o INSTALADOR (elevado) chama o app para criar as regras. Sem PowerShell de
+/// propósito: política de script de empresa não atrapalha, e nada do usuário é carregado elevado.
+pub const ARGUMENTO_DO_INSTALADOR: &str = "--firewall-do-agente=aplicar";
+
+/// Redes que o agente não pode alcançar: privadas, link-local, CGNAT, multicast e a sub-rede local.
+pub const FAIXAS_BLOQUEADAS: &str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,\
+100.64.0.0/10,224.0.0.0/4,fc00::/7,fe80::/10,ff00::/8,LocalSubnet";
+
+/// Nome da regra de cada vaga (1 a 6). O desinstalador remove por este nome (hooks.nsh).
+pub fn nome_da_regra(vaga: usize) -> String {
+    format!("{GRUPO_FIREWALL_AGENTE} {vaga}")
+}
+
+/// Se o processo foi chamado pelo instalador, cria as regras e devolve o código de saída.
+pub fn atender_instalador<I: IntoIterator<Item = String>>(args: I) -> Option<i32> {
+    if !args.into_iter().any(|a| a == ARGUMENTO_DO_INSTALADOR) {
+        return None;
+    }
+    Some(match aplicar_regras() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("firewall do agente: {e}");
+            1
+        }
+    })
+}
+
+/// Recria as 6 regras de bloqueio e confere, lendo de volta, que ficaram valendo.
+#[cfg(windows)]
+fn aplicar_regras() -> Result<(), String> {
+    std::thread::spawn(aplicar_regras_com)
+        .join()
+        .map_err(|_| "thread de criação das regras falhou".to_string())??;
+    if estado()?.regras_ok {
+        Ok(())
+    } else {
+        Err("as regras foram criadas, mas não aparecem válidas na leitura".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn aplicar_regras() -> Result<(), String> {
+    Err("só no Windows".into())
+}
+
+#[cfg(windows)]
+fn aplicar_regras_com() -> Result<(), String> {
+    use windows::core::{Interface, BSTR};
+    use windows::Win32::Foundation::VARIANT_TRUE;
+    use windows::Win32::NetworkManagement::WindowsFirewall::{
+        INetFwPolicy2, INetFwRule, INetFwRule3, NetFwPolicy2, NetFwRule, NET_FW_ACTION_BLOCK,
+        NET_FW_PROFILE2_ALL, NET_FW_RULE_DIR_OUT,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+
+    // Thread própria que termina em seguida: não precisa de CoUninitialize.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
+        .map_err(|e| format!("CoInitializeEx falhou: {e}"))?;
+    let policy: INetFwPolicy2 = unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL) }
+        .map_err(|e| format!("Firewall do Windows indisponível: {e}"))?;
+    let regras = unsafe { policy.Rules() }.map_err(|e| format!("falha ao abrir as regras: {e}"))?;
+
+    for (i, sid) in SIDS.iter().enumerate() {
+        let nome = BSTR::from(nome_da_regra(i + 1));
+        // Remove(nome) tira UMA por vez, e nome que não existe também devolve Ok.
+        for _ in 0..4 {
+            let _ = unsafe { regras.Remove(&nome) };
+        }
+        let criar = || -> windows::core::Result<()> {
+            unsafe {
+                let regra: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_ALL)?;
+                regra.SetName(&nome)?;
+                regra.SetDescription(&BSTR::from(
+                    "Impede que os agentes do Haxys Flow alcancem a rede local deste computador.",
+                ))?;
+                regra.SetGrouping(&BSTR::from(GRUPO_FIREWALL_AGENTE))?;
+                regra.SetDirection(NET_FW_RULE_DIR_OUT)?;
+                regra.SetAction(NET_FW_ACTION_BLOCK)?;
+                regra.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
+                regra.SetRemoteAddresses(&BSTR::from(FAIXAS_BLOQUEADAS))?;
+                regra
+                    .cast::<INetFwRule3>()?
+                    .SetLocalAppPackageId(&BSTR::from(*sid))?;
+                regra.SetEnabled(VARIANT_TRUE)?;
+                regras.Add(&regra)
+            }
+        };
+        criar().map_err(|e| format!("falha ao criar a regra {}: {e}", i + 1))?;
+    }
+    Ok(())
+}
+
 /// Consulta `INetFwPolicy2` em uma thread dedicada com COM inicializado.
 #[cfg(windows)]
 pub fn estado() -> Result<EstadoDoFirewall, String> {
@@ -414,6 +507,14 @@ mod tests {
         fn estado_redes(&self) -> Result<EstadoDasRedes, String> {
             self.redes.clone()
         }
+    }
+
+    #[test]
+    fn so_o_argumento_exato_do_instalador_aciona_a_criacao() {
+        for args in [vec![], vec!["--autostart"], vec!["--firewall-do-agente=outra"], vec!["--firewall-do-agente"]] {
+            assert_eq!(atender_instalador(args.into_iter().map(String::from)), None);
+        }
+        assert_eq!(nome_da_regra(1), "Haxys Flow - agente isolado 1");
     }
 
     fn seis_regras_validas() -> Vec<RegraFirewallObservada> {

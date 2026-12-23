@@ -117,6 +117,11 @@ pub fn fechar_janela_principal(app: &AppHandle<Wry>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Chamado pelo instalador, elevado: cria as regras e sai, antes de existir janela.
+    if let Some(codigo) = motor::processos::firewall::atender_instalador(std::env::args()) {
+        std::process::exit(codigo);
+    }
+
     ARRANQUE_AUTOMATICO.store(
         std::env::args().any(|a| a.contains("--autostart") || a.contains("--hidden")),
         Ordering::SeqCst,

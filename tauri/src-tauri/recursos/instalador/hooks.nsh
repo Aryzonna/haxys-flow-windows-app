@@ -1,65 +1,34 @@
-!macro _HAXYS_RESOLVER_POWERSHELL
-  StrCpy $1 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
-  ${If} ${FileExists} "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-    StrCpy $1 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-  ${EndIf}
-!macroend
-
-!macro _HAXYS_APLICAR_REGRA_SID NOME_REGRA SID
-  nsExec::ExecToLog `"$1" -NoProfile -NonInteractive -Command "$$env:PSModulePath = \"$$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\";$$ErrorActionPreference='Stop';Import-Module \"$$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\NetSecurity\NetSecurity.psd1\";$$g='Haxys Flow - agente isolado';$$n='${NOME_REGRA}';$$l=$$n+'-LocalSubnet';$$s='${SID}';$$a='10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','100.64.0.0/10','224.0.0.0/4','fc00::/7','fe80::/10','ff00::/8';function r($$x,$$y){$$p=@{Direction='Outbound';Action='Block';Profile='Any';Package=$$s;RemoteAddress=$$y};if(Get-NetFirewallRule -Name $$x -EA 0){Set-NetFirewallRule -Name $$x -NewDisplayName $$g -Enabled True @p}else{$$null=New-NetFirewallRule -Name $$x -DisplayName $$g -Group $$g @p}};try{r $$n ($$a+'LocalSubnet');Remove-NetFirewallRule -Name $$l -EA 0}catch{r $$n $$a;r $$l 'LocalSubnet'}"`
-  Pop $0
-  ${If} $0 != "0"
-    DetailPrint "Aviso: configuracao de firewall do agente (${NOME_REGRA}) falhou ($0); seguindo instalacao."
-    StrCpy $2 "1"
-  ${EndIf}
-!macroend
-
-!macro _HAXYS_LIMPAR_REGRAS_ANTIGAS
-  nsExec::ExecToLog `"$1" -NoProfile -NonInteractive -Command "$$env:PSModulePath = \"$$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\";$$ErrorActionPreference='Stop';Import-Module \"$$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\NetSecurity\NetSecurity.psd1\";Get-NetFirewallRule -Group 'Haxys Flow - agente isolado' -EA 0|Where-Object{$$_.Name -notmatch '^HaxysFlow-Agente-[1-6](-LocalSubnet)?$$'}|Remove-NetFirewallRule"`
-  Pop $0
-  ${If} $0 != "0"
-    DetailPrint "Aviso: limpeza de regras antigas de firewall do agente falhou ($0); seguindo instalacao."
-    StrCpy $2 "1"
-  ${EndIf}
-!macroend
-
+; As regras de firewall do agente são criadas pelo PRÓPRIO app, chamado aqui com privilégio
+; (src/motor/firewall.rs). Sem PowerShell: política de script não atrapalha.
 !macro _HAXYS_INSTALAR_FIREWALL
   Push $0
-  Push $1
-  Push $2
-  !insertmacro _HAXYS_RESOLVER_POWERSHELL
-  StrCpy $2 "0"
-  !insertmacro _HAXYS_APLICAR_REGRA_SID "HaxysFlow-Agente-1" "S-1-15-2-2161703272-637609587-2657860022-3694716476-2407013373-453672763-1338619998"
-  !insertmacro _HAXYS_APLICAR_REGRA_SID "HaxysFlow-Agente-2" "S-1-15-2-1064565724-1440494803-3131686316-3218344868-1725980656-3188042512-2538040608"
-  !insertmacro _HAXYS_APLICAR_REGRA_SID "HaxysFlow-Agente-3" "S-1-15-2-1072111598-58408211-1763189605-1844552466-1282441704-4166799375-3173903218"
-  !insertmacro _HAXYS_APLICAR_REGRA_SID "HaxysFlow-Agente-4" "S-1-15-2-3387554059-3963959531-69335369-3739126082-1935155490-1510691949-9989088"
-  !insertmacro _HAXYS_APLICAR_REGRA_SID "HaxysFlow-Agente-5" "S-1-15-2-2206560660-355324228-455604637-2197380177-358544823-3048129453-76498340"
-  !insertmacro _HAXYS_APLICAR_REGRA_SID "HaxysFlow-Agente-6" "S-1-15-2-1769173200-4045454108-380269193-1146106582-2069606126-938530903-446008384"
-  ${If} $2 == "0"
-    !insertmacro _HAXYS_LIMPAR_REGRAS_ANTIGAS
-  ${EndIf}
+  nsExec::ExecToLog '"$INSTDIR\haxys-flow.exe" --firewall-do-agente=aplicar'
+  Pop $0
   SetRegView 64
-  ${If} $2 == "0"
+  ${If} $0 == "0"
     WriteRegDWORD HKLM "Software\Haxys\Flow" "FirewallDoAgente" 0
   ${Else}
+    DetailPrint "Aviso: protecao de rede do agente falhou ($0); seguindo instalacao."
     WriteRegDWORD HKLM "Software\Haxys\Flow" "FirewallDoAgente" 1
   ${EndIf}
   SetRegView lastused
-  Pop $2
-  Pop $1
+  Pop $0
+!macroend
+
+; Roda depois de o app ter sido apagado, por isso é o netsh, e pelo nome exato de cada regra.
+!macro _HAXYS_REMOVER_REGRA VAGA
+  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Haxys Flow - agente isolado ${VAGA}"'
   Pop $0
 !macroend
 
 !macro _HAXYS_REMOVER_FIREWALL
   Push $0
-  Push $1
-  !insertmacro _HAXYS_RESOLVER_POWERSHELL
-  nsExec::ExecToLog `"$1" -NoProfile -NonInteractive -Command "$$env:PSModulePath = \"$$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\";$$ErrorActionPreference='Stop';Import-Module \"$$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\NetSecurity\NetSecurity.psd1\";Get-NetFirewallRule -Group 'Haxys Flow - agente isolado' -EA 0|Remove-NetFirewallRule"`
-  Pop $0
-  ${If} $0 != "0"
-    DetailPrint "Aviso: remocao de firewall do agente falhou ($0); seguindo desinstalacao."
-  ${EndIf}
-  Pop $1
+  !insertmacro _HAXYS_REMOVER_REGRA 1
+  !insertmacro _HAXYS_REMOVER_REGRA 2
+  !insertmacro _HAXYS_REMOVER_REGRA 3
+  !insertmacro _HAXYS_REMOVER_REGRA 4
+  !insertmacro _HAXYS_REMOVER_REGRA 5
+  !insertmacro _HAXYS_REMOVER_REGRA 6
   Pop $0
 !macroend
 

@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
 #[path = "sids_do_agente.rs"]
 mod sids_do_agente;
 #[path = "firewall.rs"]
-mod firewall;
+pub(crate) mod firewall;
 
 use super::claude;
 use super::isolamento::{Isolamento, ProcessoIsolado, Vaga};
